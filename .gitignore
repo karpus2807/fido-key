@@ -1,0 +1,32 @@
+# ESP-IDF / build
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+.cache/
+
+# Local secrets / device identity
+**/device_config.h
+**/*.pem
+**/*.key
+secrets/
+.env
+.env.*
+
+# Toolchain (installed separately)
+.espressif/
+esp-idf/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+__pycache__/
+*.pyc
+
+# Vendor clones keep their own .git; do not commit build artifacts inside them
+vendor/**/build/
+vendor/**/sdkconfig
+vendor/**/managed_components/

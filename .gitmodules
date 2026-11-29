@@ -1,0 +1,6 @@
+[submodule "vendor/FromRiga82-esp32c3"]
+	path = vendor/FromRiga82-esp32c3
+	url = https://github.com/FromRiga82/esp32c3.git
+[submodule "vendor/itres-labs-esp32-fido2-lab"]
+	path = vendor/itres-labs-esp32-fido2-lab
+	url = https://github.com/itres-labs/esp32-fido2-lab.git

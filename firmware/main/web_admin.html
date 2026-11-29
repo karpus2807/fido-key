@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Fidokey Admin</title>
+<style>
+:root{--bg:#0f1419;--card:#1a222c;--fg:#e7ecf1;--mut:#8b9aab;--acc:#3d9cf0;--ok:#3ecf8e;--bad:#f07178;--bd:#2a3542}
+*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:1rem 1.2rem;border-bottom:1px solid var(--bd);display:flex;justify-content:space-between;align-items:center}
+h1{font-size:1.1rem;margin:0;letter-spacing:.04em}h2{font-size:.95rem;margin:0 0 .6rem;color:var(--acc)}
+main{max-width:720px;margin:0 auto;padding:1rem}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:1rem;margin:0 0 .9rem}
+label{display:block;font-size:.8rem;color:var(--mut);margin:.4rem 0 .15rem}
+input,select,button{font:inherit}input,select{width:100%;padding:.5rem .6rem;border-radius:6px;border:1px solid var(--bd);background:#0c1015;color:var(--fg)}
+button{cursor:pointer;border:0;border-radius:6px;padding:.5rem .9rem;background:var(--acc);color:#041018;font-weight:600;margin:.25rem .35rem .25rem 0}
+button.sec{background:#2a3542;color:var(--fg)}button.bad{background:var(--bad);color:#1a0808}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end}.row>*{flex:1;min-width:120px}
+.stat{display:grid;grid-template-columns:1fr 1fr;gap:.4rem .8rem;font-size:.9rem}
+.stat b{color:var(--mut);font-weight:500}.ok{color:var(--ok)}.bad{color:var(--bad)}
+.msg{min-height:1.2em;font-size:.85rem;color:var(--mut);margin:.4rem 0}
+table{width:100%;border-collapse:collapse;font-size:.85rem}td,th{padding:.35rem;border-bottom:1px solid var(--bd);text-align:left}
+.hidden{display:none}#loginBox{max-width:360px;margin:3rem auto}
+.banner{background:#3a2a12;border:1px solid #8a6a2a;color:#f0d78c;padding:.6rem .8rem;border-radius:8px;margin-bottom:.8rem;font-size:.85rem}
+nav{display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:.8rem}
+nav button{background:#243040;color:var(--fg);font-weight:500;font-size:.85rem}
+nav button.on{background:var(--acc);color:#041018;font-weight:700}
+#qrVideo{width:100%;max-height:360px;background:#000;border-radius:8px;object-fit:cover;display:block;cursor:crosshair}
+#qrWrap{position:relative;margin:.35rem 0}
+#qrWrap.hidden{display:none}
+#qrHint{position:absolute;left:0;right:0;bottom:.4rem;text-align:center;font-size:.75rem;color:#cfe6ff;text-shadow:0 1px 2px #000;pointer-events:none}
+#qrCanvas{display:none}
+</style>
+</head>
+<body>
+<div id="loginBox" class="card">
+  <h1>Fidokey Admin</h1>
+  <p class="msg">LAB only — default <code>admin / admin</code></p>
+  <label>User</label><input id="lu" value="admin" autocomplete="username"/>
+  <label>Password</label><input id="lp" type="password" value="admin" autocomplete="current-password"/>
+  <div class="msg" id="lmsg"></div>
+  <button onclick="doLogin()">Login</button>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <h1>FIDOKEY</h1>
+  <button class="sec" onclick="doLogout()">Logout</button>
+</header>
+<main>
+  <div id="defBanner" class="banner hidden">Default admin password still active — change it under Account.</div>
+  <nav id="tabs">
+    <button class="on" data-t="dash">Status</button>
+    <button data-t="wifi">Wi‑Fi</button>
+    <button data-t="ble">Bluetooth</button>
+    <button data-t="time">Time</button>
+    <button data-t="pin">FIDO PIN</button>
+    <button data-t="otp">OTP</button>
+    <button data-t="acct">Account</button>
+  </nav>
+
+  <section id="dash" class="card">
+    <h2>Device status</h2>
+    <div class="stat" id="dashStat"></div>
+    <button class="sec" onclick="refresh()">Refresh</button>
+  </section>
+
+  <section id="wifi" class="card hidden">
+    <h2>Wi‑Fi</h2>
+    <div class="stat" id="wifiStat"></div>
+    <h2 style="margin-top:1rem">Connect STA</h2>
+    <div class="row">
+      <div><label>SSID</label><input id="wssid"/></div>
+      <div><label>Password</label><input id="wpass" type="password"/></div>
+    </div>
+    <button onclick="wifiConnect()">Connect</button>
+    <button class="sec" onclick="wifiScan()">Scan</button>
+    <button class="sec" onclick="api('POST','/api/wifi/disconnect')">Disconnect</button>
+    <button class="bad" onclick="api('POST','/api/wifi/forget')">Forget</button>
+    <div class="msg" id="wmsg"></div>
+    <table><thead><tr><th>SSID</th><th>RSSI</th><th></th></tr></thead><tbody id="wscan"></tbody></table>
+    <h2 style="margin-top:1rem">SoftAP</h2>
+    <div class="row">
+      <div><label>AP SSID</label><input id="apssid"/></div>
+      <div><label>AP Password (≥8)</label><input id="appass" type="password"/></div>
+    </div>
+    <label><input type="checkbox" id="apen" checked/> SoftAP enabled</label>
+    <button onclick="apSave()">Save AP</button>
+  </section>
+
+  <section id="ble" class="card hidden">
+    <h2>Bluetooth LE</h2>
+    <div class="stat" id="bleStat"></div>
+    <label>Device name</label><input id="blename"/>
+    <button onclick="bleName()">Set name</button>
+    <button onclick="bleEn(true)">Enable</button>
+    <button class="sec" onclick="bleEn(false)">Disable</button>
+    <button onclick="bleAdv(true)">Advertise ON</button>
+    <button class="sec" onclick="bleAdv(false)">Advertise OFF</button>
+    <div class="msg" id="bmsg"></div>
+  </section>
+
+  <section id="time" class="card hidden">
+    <h2>Time / SNTP</h2>
+    <div class="stat" id="timeStat"></div>
+    <button onclick="api('POST','/api/time/sync').then(refresh)">SNTP sync now</button>
+    <button class="sec" onclick="setBrowserTime()">Set from this browser</button>
+    <div class="msg">When STA has internet, time auto-syncs via NTP (needed for TOTP).</div>
+  </section>
+
+  <section id="pin" class="card hidden">
+    <h2>FIDO clientPIN</h2>
+    <div class="stat" id="pinStat"></div>
+    <p class="msg">Lab policy: passphrase ≥ 12 characters (UTF-8).</p>
+    <div id="pinSetBox">
+      <label>New PIN</label><input id="pin1" type="password"/>
+      <label>Confirm</label><input id="pin2" type="password"/>
+      <button onclick="pinSet()">Set PIN</button>
+    </div>
+    <div id="pinChgBox" class="hidden">
+      <label>Current PIN</label><input id="pinOld" type="password"/>
+      <label>New PIN</label><input id="pinNew" type="password"/>
+      <button onclick="pinChange()">Change PIN</button>
+    </div>
+    <div class="msg" id="pmsg"></div>
+  </section>
+
+  <section id="otp" class="card hidden">
+    <h2>TOTP / HOTP</h2>
+    <table><thead><tr><th>#</th><th>Kind</th><th>Name</th><th>Code</th><th></th></tr></thead><tbody id="otpl"></tbody></table>
+
+    <h2 style="margin-top:1rem">Scan QR (browser camera)</h2>
+    <div id="httpsHint" class="banner hidden">Firefox/Chrome block camera on plain <b>http://</b>. Open <b>https://</b> same IP (port 443), accept the LAB self-signed warning, then camera works. Or upload a QR screenshot below.</div>
+    <p class="msg">Google Authenticator <b>Transfer accounts</b> export QR, or <code>otpauth://</code>. HTTPS + autofocus; tap video to refocus.</p>
+    <div id="qrWrap" class="hidden">
+      <video id="qrVideo" playsinline muted autoplay></video>
+      <div id="qrHint">Hold steady · tap to focus</div>
+    </div>
+    <canvas id="qrCanvas"></canvas>
+    <button onclick="qrStart()">Open camera</button>
+    <button class="sec" onclick="qrStop()">Stop</button>
+    <label>Or upload QR image</label>
+    <input type="file" id="qrFile" accept="image/*" onchange="qrFromFile(event)"/>
+    <label>Or paste otpauth / migration URL</label>
+    <input id="qrPaste" placeholder="otpauth://… or otpauth-migration://…"/>
+    <button class="sec" onclick="qrFromPaste()">Import paste</button>
+    <div class="msg" id="omsg"></div>
+    <div id="qrPreview" class="msg"></div>
+    <button onclick="qrImportAll()" id="qrImportBtn" class="hidden">Import all scanned</button>
+
+    <h2 style="margin-top:1rem">Manual add</h2>
+    <div class="row">
+      <div><label>Kind</label><select id="okind"><option value="totp">TOTP</option><option value="hotp">HOTP</option></select></div>
+      <div><label>Name</label><input id="oname"/></div>
+    </div>
+    <label>Base32 secret</label><input id="osec"/>
+    <label>HOTP start counter</label><input id="octr" value="0"/>
+    <button onclick="otpAdd()">Add</button>
+    <button class="bad" onclick="otpClear()">Clear all</button>
+  </section>
+
+  <section id="acct" class="card hidden">
+    <h2>Admin password</h2>
+    <label>Current</label><input id="aold" type="password"/>
+    <label>New</label><input id="anew" type="password"/>
+    <label>Confirm</label><input id="anew2" type="password"/>
+    <button onclick="acctPass()">Change password</button>
+    <div class="msg" id="amsg"></div>
+  </section>
+</main>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+const $$=s=>[...document.querySelectorAll(s)];
+async function api(method,url,body){
+  const opt={method,credentials:'same-origin',headers:{}};
+  if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body)}
+  const r=await fetch(url,opt);
+  const t=await r.text();
+  let j;try{j=JSON.parse(t)}catch(e){j={ok:false,error:t||r.status}}
+  if(r.status===401){showLogin();throw new Error('auth')}
+  return j;
+}
+function showLogin(){$('#app').classList.add('hidden');$('#loginBox').classList.remove('hidden')}
+function showApp(){$('#loginBox').classList.add('hidden');$('#app').classList.remove('hidden')}
+async function doLogin(){
+  const j=await api('POST','/api/login',{user:$('#lu').value,pass:$('#lp').value});
+  $('#lmsg').textContent=j.ok?'':'Login failed';
+  if(j.ok){showApp();refresh()}
+}
+async function doLogout(){await api('POST','/api/logout');showLogin()}
+$$('#tabs button').forEach(b=>b.onclick=()=>{
+  $$('#tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  ['dash','wifi','ble','time','pin','otp','acct'].forEach(id=>{
+    const el=$('#'+id);if(!el)return;el.classList.toggle('hidden',id!==b.dataset.t)
+  });
+});
+function kv(el,rows){el.innerHTML=rows.map(([k,v,c])=>`<div><b>${k}</b></div><div class="${c||''}">${v}</div>`).join('')}
+async function refresh(){
+  const s=await api('GET','/api/status');
+  $('#defBanner').classList.toggle('hidden',!s.default_admin);
+  kv($('#dashStat'),[
+    ['USB FIDO','active'],
+    ['Admin default',s.default_admin?'YES — change it':'no',s.default_admin?'bad':'ok'],
+    ['Time set',s.time_set?'yes':'no',s.time_set?'ok':'bad'],
+    ['Unix',s.unix],
+    ['SNTP',s.sntp?'synced':'—',s.sntp?'ok':''],
+    ['CMOS',!s.rtc?'missing':(s.rtc_status==='ok'?'CMOS OK':'Replace cell / time lost'),s.rtc_status==='ok'?'ok':'bad'],
+    ['FIDO PIN',s.pin_set?('set ('+s.pin_retries+' tries)'):'not set',s.pin_set?'ok':'bad'],
+    ['OTP accounts',s.otp_count],
+    ['Battery',s.battery?(s.battery.percent>=0?s.battery.percent+'% '+s.battery.state+' ('+s.battery.mv+'mV)':'n/a'):'—'],
+    ['AP', (s.wifi&&s.wifi.ap_ssid)||'—'],
+    ['AP IP',(s.wifi&&s.wifi.ap_ip)||'—'],
+    ['STA',(s.wifi&&s.wifi.sta_ssid)||'—'],
+    ['STA IP',(s.wifi&&s.wifi.sta_ip)||'—'],
+    ['Open UI', 'http://fidokey.local  or  AP/STA IP'],
+    ['BLE',s.ble&&s.ble.enabled?(s.ble.advertising?'adv':'on'):'off']
+  ]);
+  if(s.wifi){
+    kv($('#wifiStat'),[
+      ['AP (always on)',s.wifi.ap_up?'yes':'no'],['AP SSID',s.wifi.ap_ssid],
+      ['AP URL','http://'+(s.wifi.ap_ip||'192.168.4.1')],
+      ['STA SSID',s.wifi.sta_ssid||'—'],
+      ['STA URL',s.wifi.sta_ip?('http://'+s.wifi.sta_ip):'—'],
+      ['mDNS','http://fidokey.local'],
+      ['RSSI',s.wifi.rssi||'—'],['SNTP',s.sntp?'ok':'no']
+    ]);
+    $('#apssid').value=s.wifi.ap_ssid||'';
+    $('#apen').checked=true;
+    $('#apen').disabled=true;
+  }
+  if(s.ble){
+    kv($('#bleStat'),[
+      ['Enabled',s.ble.enabled?'yes':'no',s.ble.enabled?'ok':''],
+      ['Advertising',s.ble.advertising?'yes':'no'],
+      ['Connected',s.ble.connected?'yes':'no'],
+      ['Name',s.ble.name],['Addr',s.ble.addr]
+    ]);
+    $('#blename').value=s.ble.name||'';
+  }
+  kv($('#timeStat'),[
+    ['Unix',s.unix],
+    ['Set',s.time_set?'yes':'no',s.time_set?'ok':'bad'],
+    ['SNTP',s.sntp?'synced':'waiting'],
+    ['CMOS',!s.rtc?'missing':(s.rtc_status==='ok'?'CMOS OK':'Replace cell / time lost'),s.rtc_status==='ok'?'ok':'bad']
+  ]);
+  const th=$('#time').querySelector('.msg');
+  if(th) th.textContent=s.rtc_status==='ok'
+    ? 'CMOS OK — coin cell holding time. STA+internet pe SNTP auto-sync + CMOS save.'
+    : (s.rtc_status==='time_lost'
+      ? 'Replace cell / time lost (OSF) — fit CR2032, then SNTP or Set from browser.'
+      : 'When STA has internet, time auto-syncs via NTP (needed for TOTP).');
+  kv($('#pinStat'),[
+    ['Configured',s.pin_set?'yes':'no',s.pin_set?'ok':'bad'],['Retries left',s.pin_retries]
+  ]);
+  $('#pinSetBox').classList.toggle('hidden',!!s.pin_set);
+  $('#pinChgBox').classList.toggle('hidden',!s.pin_set);
+  const o=await api('GET','/api/otp');
+  const tb=$('#otpl');tb.innerHTML='';
+  (o.accounts||[]).forEach(a=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${a.i}</td><td>${a.kind}</td><td>${a.name}</td><td>${a.code||'—'}${a.left!=null?' ('+a.left+'s)':''}${a.counter!=null?' c='+a.counter:''}</td>
+      <td>${a.kind==='HOTP'?`<button class="sec" onclick="hotpNext(${a.i})">Next</button>`:''}
+      <button class="bad" onclick="otpDel(${a.i})">Del</button></td>`;
+    tb.appendChild(tr);
+  });
+}
+async function wifiScan(){
+  $('#wmsg').textContent='Scanning…';
+  const j=await api('GET','/api/wifi/scan');
+  $('#wmsg').textContent=j.ok?`Found ${j.aps.length}`:(j.error||'fail');
+  const tb=$('#wscan');tb.innerHTML='';
+  (j.aps||[]).forEach(a=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${a.ssid}</td><td>${a.rssi}</td><td><button class="sec" onclick="$('#wssid').value='${a.ssid.replace(/'/g,"\\'")}'">Use</button></td>`;
+    tb.appendChild(tr);
+  });
+}
+async function wifiConnect(){
+  const j=await api('POST','/api/wifi/connect',{ssid:$('#wssid').value,pass:$('#wpass').value});
+  $('#wmsg').textContent=j.ok?'Connecting…':(j.error||'fail');
+  setTimeout(refresh,2000);
+}
+async function apSave(){
+  const j=await api('POST','/api/wifi/ap',{ssid:$('#apssid').value,pass:$('#appass').value,enable:$('#apen').checked});
+  $('#wmsg').textContent=j.ok?'AP saved':(j.error||'fail');refresh();
+}
+async function bleEn(on){const j=await api('POST','/api/ble/enable',{on});$('#bmsg').textContent=j.ok?'OK':(j.error||'fail');refresh()}
+async function bleAdv(on){const j=await api('POST','/api/ble/advertise',{on});$('#bmsg').textContent=j.ok?'OK':(j.error||'fail');refresh()}
+async function bleName(){const j=await api('POST','/api/ble/name',{name:$('#blename').value});$('#bmsg').textContent=j.ok?'OK':(j.error||'fail');refresh()}
+async function setBrowserTime(){
+  const j=await api('POST','/api/time/set',{unix:Math.floor(Date.now()/1000)});
+  alert(j.ok?'Time set':'Fail');refresh();
+}
+async function pinSet(){
+  if($('#pin1').value!==$('#pin2').value){$('#pmsg').textContent='Mismatch';return}
+  const j=await api('POST','/api/pin/set',{pin:$('#pin1').value});
+  $('#pmsg').textContent=j.ok?'PIN set':(j.error||'fail');refresh();
+}
+async function pinChange(){
+  const j=await api('POST','/api/pin/change',{old:$('#pinOld').value,pin:$('#pinNew').value});
+  $('#pmsg').textContent=j.ok?'Changed':(j.error||'fail');refresh();
+}
+async function otpAdd(){
+  const j=await api('POST','/api/otp/add',{kind:$('#okind').value,name:$('#oname').value,secret:$('#osec').value,counter:parseInt($('#octr').value||'0',10)});
+  $('#omsg').textContent=j.ok?'Added':(j.error||'fail');refresh();
+}
+async function otpDel(i){await api('POST','/api/otp/del',{i});refresh()}
+async function otpClear(){if(confirm('Clear all OTP?')){await api('POST','/api/otp/clear');refresh()}}
+async function hotpNext(i){await api('POST','/api/otp/hotp_next',{i});refresh()}
+async function acctPass(){
+  if($('#anew').value!==$('#anew2').value){$('#amsg').textContent='Mismatch';return}
+  const j=await api('POST','/api/admin/password',{old:$('#aold').value,pass:$('#anew').value});
+  $('#amsg').textContent=j.ok?'Password changed — login again':(j.error||'fail');
+  if(j.ok)setTimeout(doLogout,800);
+}
+
+/* ---- QR / Google Authenticator migration ---- */
+let qrStream=null, qrTimer=null, qrPending=[], qrSeen={};
+function b32enc(bytes){
+  const A='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let out='', bits=0, val=0;
+  for(const b of bytes){
+    val=(val<<8)|b; bits+=8;
+    while(bits>=5){ out+=A[(val>>(bits-5))&31]; bits-=5; }
+  }
+  if(bits>0) out+=A[(val<<(5-bits))&31];
+  return out;
+}
+function u8fromB64url(s){
+  s=s.replace(/-/g,'+').replace(/_/g,'/');
+  while(s.length%4) s+='=';
+  const bin=atob(s); const u=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) u[i]=bin.charCodeAt(i);
+  return u;
+}
+function pbReadVarint(buf,i){
+  let x=0,s=0; for(;;){ const b=buf[i++]; x|=(b&127)<<s; if(b<128) return [x>>>0,i]; s+=7; if(s>35) throw 0; }
+}
+function pbSkip(buf,i,wt){
+  if(wt===0){ return pbReadVarint(buf,i)[1]; }
+  if(wt===1) return i+8; if(wt===5) return i+4;
+  if(wt===2){ const [n,j]=pbReadVarint(buf,i); return j+n; }
+  throw 0;
+}
+function parseOtpParams(buf){
+  let i=0, secret=null, name='', issuer='', type=2, counter=0;
+  while(i<buf.length){
+    const [tag,j]=pbReadVarint(buf,i); i=j;
+    const fn=tag>>>3, wt=tag&7;
+    if(wt===2){
+      const [n,k]=pbReadVarint(buf,i); i=k;
+      const slice=buf.slice(i,i+n); i+=n;
+      if(fn===1) secret=slice;
+      else if(fn===2) name=new TextDecoder().decode(slice);
+      else if(fn===3) issuer=new TextDecoder().decode(slice);
+    } else if(wt===0){
+      const [v,k]=pbReadVarint(buf,i); i=k;
+      if(fn===6) type=v; if(fn===7) counter=v;
+    } else i=pbSkip(buf,i,wt);
+  }
+  if(!secret||!secret.length) return null;
+  const label=(issuer?issuer+':':'')+(name||'otp');
+  return {kind: type===1?'hotp':'totp', name: label.slice(0,15), secret:b32enc(secret), counter};
+}
+function parseMigration(url){
+  const q=url.indexOf('data='); if(q<0) return [];
+  const data=decodeURIComponent(url.slice(q+5).split('&')[0]);
+  const buf=u8fromB64url(data);
+  const out=[]; let i=0;
+  while(i<buf.length){
+    const [tag,j]=pbReadVarint(buf,i); i=j;
+    const fn=tag>>>3, wt=tag&7;
+    if(fn===1 && wt===2){
+      const [n,k]=pbReadVarint(buf,i); i=k;
+      const p=parseOtpParams(buf.slice(i,i+n)); i+=n;
+      if(p) out.push(p);
+    } else i=pbSkip(buf,i,wt);
+  }
+  return out;
+}
+function parseOtpauth(url){
+  try{
+    const u=new URL(url);
+    if(u.protocol!=='otpauth:') return [];
+    const kind=(u.host||'totp').toLowerCase()==='hotp'?'hotp':'totp';
+    let name=decodeURIComponent((u.pathname||'').replace(/^\//,''))||'otp';
+    name=name.slice(0,15);
+    const secret=(u.searchParams.get('secret')||'').replace(/\s/g,'').toUpperCase();
+    if(!secret) return [];
+    const counter=parseInt(u.searchParams.get('counter')||'0',10)||0;
+    return [{kind,name,secret,counter}];
+  }catch(e){ return []; }
+}
+function parseQrText(text){
+  text=(text||'').trim();
+  if(!text) return [];
+  if(text.startsWith('otpauth-migration://')) return parseMigration(text);
+  if(text.startsWith('otpauth://')) return parseOtpauth(text);
+  return [];
+}
+function qrQueue(accounts){
+  let n=0;
+  for(const a of accounts){
+    const key=a.kind+'|'+a.name+'|'+a.secret;
+    if(qrSeen[key]) continue;
+    qrSeen[key]=1; qrPending.push(a); n++;
+  }
+  if(n){
+    $('#qrPreview').textContent=qrPending.length+' account(s) ready: '+qrPending.map(a=>a.name).join(', ');
+    $('#qrImportBtn').classList.remove('hidden');
+    $('#omsg').textContent='Scanned +'+n;
+  }
+}
+async function ensureJsQR(){
+  if(window.jsQR) return true;
+  await new Promise((res,rej)=>{
+    const s=document.createElement('script');
+    s.src='/jsQR.min.js'; s.onload=()=>res(); s.onerror=()=>rej(new Error('jsQR load fail'));
+    document.head.appendChild(s);
+  });
+  return !!window.jsQR;
+}
+function qrDecodeCanvas(c){
+  const ctx=c.getContext('2d',{willReadFrequently:true});
+  const img=ctx.getImageData(0,0,c.width,c.height);
+  if(window.jsQR){
+    const r=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});
+    return r&&r.data?r.data:null;
+  }
+  return null;
+}
+function qrTryDraw(bmp,sx,sy,sw,sh,dw,dh){
+  const c=$('#qrCanvas');
+  c.width=dw; c.height=dh;
+  const ctx=c.getContext('2d',{willReadFrequently:true});
+  ctx.drawImage(bmp,sx,sy,sw,sh,0,0,dw,dh);
+  return qrDecodeCanvas(c);
+}
+async function qrDetectBitmap(bmp){
+  await ensureJsQR();
+  const w=bmp.width||bmp.videoWidth||640;
+  const h=bmp.height||bmp.videoHeight||480;
+  if(!w||!h) return null;
+  /* full frame */
+  let text=qrTryDraw(bmp,0,0,w,h,w,h);
+  if(text) return text;
+  /* center crop — dense Google Auth migration QRs */
+  const cw=Math.floor(w*0.72), ch=Math.floor(h*0.72);
+  const sx=Math.floor((w-cw)/2), sy=Math.floor((h-ch)/2);
+  text=qrTryDraw(bmp,sx,sy,cw,ch,Math.min(cw,1000),Math.min(ch,1000));
+  if(text) return text;
+  /* tighter crop */
+  const cw2=Math.floor(w*0.5), ch2=Math.floor(h*0.5);
+  const sx2=Math.floor((w-cw2)/2), sy2=Math.floor((h-ch2)/2);
+  text=qrTryDraw(bmp,sx2,sy2,cw2,ch2,Math.min(cw2,900),Math.min(ch2,900));
+  if(text) return text;
+  if('BarcodeDetector' in window){
+    try{
+      const bd=new BarcodeDetector({formats:['qr_code']});
+      const codes=await bd.detect(bmp);
+      if(codes.length) return codes[0].rawValue||null;
+    }catch(e){}
+  }
+  return null;
+}
+async function qrHandleText(text){
+  const acc=parseQrText(text);
+  if(!acc.length){ $('#omsg').textContent='QR not otpauth / migration'; return; }
+  qrQueue(acc);
+}
+async function qrApplyFocus(point){
+  if(!qrStream) return;
+  const track=qrStream.getVideoTracks()[0];
+  if(!track) return;
+  const caps=track.getCapabilities?track.getCapabilities():{};
+  const adv=[];
+  if(caps.focusMode&&caps.focusMode.includes('continuous')) adv.push({focusMode:'continuous'});
+  else if(caps.focusMode&&caps.focusMode.includes('single-shot')) adv.push({focusMode:'single-shot'});
+  if(point&&caps.pointsOfInterest){
+    const v=$('#qrVideo');
+    const r=v.getBoundingClientRect();
+    const x=Math.min(1,Math.max(0,(point.clientX-r.left)/r.width));
+    const y=Math.min(1,Math.max(0,(point.clientY-r.top)/r.height));
+    adv.push({pointsOfInterest:[{x,y}]});
+  }
+  try{
+    if(adv.length) await track.applyConstraints({advanced:adv});
+    else if(caps.focusMode) await track.applyConstraints({focusMode:caps.focusMode.includes('continuous')?'continuous':caps.focusMode[0]});
+  }catch(e){}
+}
+async function qrOpenCamera(){
+  const tries=[
+    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},focusMode:{ideal:'continuous'}}},
+    {audio:false,video:{facingMode:'user',width:{ideal:1920},height:{ideal:1080},focusMode:{ideal:'continuous'}}},
+    {audio:false,video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}}},
+    {audio:false,video:true}
+  ];
+  let last=null;
+  for(const c of tries){
+    try{ return await navigator.mediaDevices.getUserMedia(c); }
+    catch(e){ last=e; }
+  }
+  throw last||new Error('no camera');
+}
+async function qrTick(){
+  const v=$('#qrVideo'); if(!v||v.readyState<2) return;
+  try{
+    const text=await qrDetectBitmap(v);
+    if(text) await qrHandleText(text);
+  }catch(e){}
+}
+async function qrStart(){
+  qrStop();
+  if(!window.isSecureContext){
+    $('#httpsHint').classList.remove('hidden');
+    const host=location.hostname;
+    $('#omsg').textContent='HTTP blocks camera. Open https://'+host+' (accept cert), or upload QR screenshot.';
+    return;
+  }
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    $('#httpsHint').classList.remove('hidden');
+    $('#omsg').textContent='Camera API missing in this context — use HTTPS or upload/paste';
+    return;
+  }
+  try{
+    await ensureJsQR();
+    qrStream=await qrOpenCamera();
+    const v=$('#qrVideo');
+    v.srcObject=qrStream;
+    $('#qrWrap').classList.remove('hidden');
+    await v.play();
+    await qrApplyFocus(null);
+    v.onclick=(ev)=>qrApplyFocus(ev);
+    qrTimer=setInterval(qrTick, 280);
+    const caps=(qrStream.getVideoTracks()[0].getCapabilities&&qrStream.getVideoTracks()[0].getCapabilities())||{};
+    $('#omsg').textContent=caps.focusMode?'Autofocus on — point at QR (tap to refocus)':'Point camera at QR (tap preview if soft)';
+  }catch(e){ $('#omsg').textContent='Camera denied: '+e.message; }
+}
+function qrStop(){
+  if(qrTimer){ clearInterval(qrTimer); qrTimer=null; }
+  if(qrStream){ qrStream.getTracks().forEach(t=>t.stop()); qrStream=null; }
+  const v=$('#qrVideo'); if(v){ v.srcObject=null; v.onclick=null; }
+  const w=$('#qrWrap'); if(w) w.classList.add('hidden');
+}
+async function qrFromFile(ev){
+  const f=ev.target.files&&ev.target.files[0]; if(!f) return;
+  const bmp=await createImageBitmap(f);
+  try{
+    const text=await qrDetectBitmap(bmp);
+    if(text) await qrHandleText(text);
+    else $('#omsg').textContent='No QR in image';
+  }catch(e){ $('#omsg').textContent='Decode fail: '+e.message; }
+}
+function qrFromPaste(){
+  qrHandleText($('#qrPaste').value);
+}
+async function qrImportAll(){
+  if(!qrPending.length) return;
+  let ok=0, fail=0;
+  $('#omsg').textContent='Importing…';
+  for(const a of qrPending){
+    const j=await api('POST','/api/otp/add',{kind:a.kind,name:a.name,secret:a.secret,counter:a.counter||0});
+    if(j.ok) ok++; else fail++;
+  }
+  qrPending=[]; qrSeen={};
+  $('#qrImportBtn').classList.add('hidden');
+  $('#qrPreview').textContent='';
+  $('#omsg').textContent='Imported '+ok+(fail?(' · failed '+fail):'');
+  qrStop(); refresh();
+}
+if(!window.isSecureContext) $('#httpsHint').classList.remove('hidden');
+api('GET','/api/status').then(s=>{showApp();refresh()}).catch(()=>showLogin());
+</script>
+</body>
+</html>
