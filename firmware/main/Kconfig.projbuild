@@ -1,0 +1,56 @@
+menu "Fidokey / FIDO2 lab - board"
+    choice FIDO_BOARD
+        prompt "Hardware"
+        default FIDO_BOARD_FIDOKEY
+        config FIDO_BOARD_FIDOKEY
+            bool "Fidokey ESP32-S3 (external touch sensor for UP)"
+        config FIDO_BOARD_ATOMS3U
+            bool "M5Stack AtomS3U (button GPIO41)"
+        config FIDO_BOARD_LILYGO
+            bool "LILYGO T-Dongle-S3 (BOOT GPIO0)"
+        config FIDO_BOARD_WAVESHARE
+            bool "Waveshare ESP32-S3-GEEK (BOOT GPIO0)"
+    endchoice
+
+    config FIDOKEY_UP_GPIO
+        int "User-presence touch sensor I/O GPIO"
+        default 1
+        depends on FIDO_BOARD_FIDOKEY
+        range 1 48
+        help
+            Digital output from a 3-pin touch module (VCC/GND/I/O).
+            Default GPIO1. Do not use 0 (BOOT), 19/20 (USB), 21/47 (PN532 I2C),
+            35-37 (PSRAM), or 45 (strapping).
+
+    config FIDOKEY_UP_ACTIVE_HIGH
+        bool "Touch sensor I/O is active HIGH when touched"
+        default y
+        depends on FIDO_BOARD_FIDOKEY
+        help
+            Typical TTP223 modules output HIGH when touched (default).
+            Disable if your module is active LOW.
+endmenu
+
+menu "Fidokey PN532 (Phase 2 bring-up)"
+    config FIDOKEY_PN532_ENABLE
+        bool "Probe PN532 on boot (I2C GetFirmwareVersion)"
+        default n
+        help
+            Deferred while OLED/FIDO UI ships. NFC bring-up later.
+
+    choice FIDOKEY_PN532_PINS
+        prompt "PN532 I2C pins"
+        default FIDOKEY_PN532_PINS_21_47
+        depends on FIDOKEY_PN532_ENABLE
+        config FIDOKEY_PN532_PINS_21_47
+            bool "SDA=GPIO21 SCL=GPIO47 (default)"
+        config FIDOKEY_PN532_PINS_1_47
+            bool "SDA=GPIO1 SCL=GPIO47 (conflicts with default touch I/O)"
+        config FIDOKEY_PN532_PINS_14_47
+            bool "SDA=GPIO14 SCL=GPIO47"
+        config FIDOKEY_PN532_PINS_42_47
+            bool "SDA=GPIO42 SCL=GPIO47"
+        config FIDOKEY_PN532_PINS_48_47
+            bool "SDA=GPIO48 SCL=GPIO47 (avoid — WS2812 on many boards)"
+    endchoice
+endmenu
