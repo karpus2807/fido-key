@@ -30,6 +30,22 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
 #qrWrap.hidden{display:none}
 #qrHint{position:absolute;left:0;right:0;bottom:.4rem;text-align:center;font-size:.75rem;color:#cfe6ff;text-shadow:0 1px 2px #000;pointer-events:none}
 #qrCanvas{display:none}
+#qrStage{position:relative;background:#000;border-radius:8px;overflow:hidden}
+#qrStage video,#qrStage img{width:100%;max-height:360px;background:#000;object-fit:cover;display:block}
+#qrOverlay{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+#qrStill.hidden{display:none}
+#qrTools{margin:.35rem 0 0;align-items:end}
+#qrZoomBox{min-width:140px}
+#qrResults,#qrTextHits{margin:.4rem 0}
+#otpl td.otpName,#otpl td.otpCode{white-space:normal;word-break:break-word;max-width:16rem}
+#otpl tr.otpRow{cursor:pointer}
+#otpl tr.otpRow:hover{background:rgba(255,255,255,.04)}
+#otpDetail{margin:.6rem 0;padding:.7rem;border:1px solid var(--bd);border-radius:8px}
+#otpDetail .otpDecoded{margin:.2rem 0 0;white-space:pre-wrap;word-break:break-word}
+#enterBox{margin:.4rem 0}
+.qrDecoded{margin:.25rem 0 0;white-space:pre-wrap;word-break:break-all;font:12px/1.35 ui-monospace,monospace;color:var(--fg)}
+.qrHit{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.4rem 0;border-bottom:1px solid var(--bd)}
+.qrHit b{font-weight:600}
 </style>
 </head>
 <body>
@@ -71,14 +87,44 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
     <h2 style="margin-top:1rem">Connect STA</h2>
     <div class="row">
       <div><label>SSID</label><input id="wssid"/></div>
-      <div><label>Password</label><input id="wpass" type="password"/></div>
+      <div><label>Password / EAP password</label><input id="wpass" type="password"/></div>
     </div>
+    <div class="row">
+      <div><label>Username / identity</label><input id="wuser" autocomplete="off"/></div>
+      <div><label>Network type</label>
+        <select id="wtype" onchange="wifiTypeChanged()">
+          <option value="auto">Auto (from scan)</option>
+          <option value="psk">Password (WPA/WPA2/WPA3)</option>
+          <option value="open">Open</option>
+          <option value="enterprise">Enterprise (802.1X)</option>
+          <option value="wep">WEP</option>
+        </select>
+      </div>
+    </div>
+    <label><input type="checkbox" id="whidden"/> Hidden SSID</label>
+    <details id="wadv">
+      <summary>Advanced (enterprise)</summary>
+      <div class="row">
+        <div><label>EAP method</label>
+          <select id="weap"><option value="peap">PEAP</option><option value="ttls">TTLS</option></select>
+        </div>
+        <div><label>Phase 2</label>
+          <select id="wph2"><option value="mschapv2">MSCHAPv2</option><option value="pap">PAP</option></select>
+        </div>
+      </div>
+      <label>Anonymous identity (optional outer identity)</label>
+      <input id="wanon" autocomplete="off"/>
+      <label><input type="checkbox" id="wvalidate"/> Validate server certificate</label>
+      <p class="msg">Skipping server-certificate validation is weaker — the AP is not authenticated. Leave this off unless you paste a CA cert.</p>
+      <label>CA certificate (PEM, optional)</label>
+      <textarea id="wca" rows="4" style="width:100%;background:#0c1015;color:var(--fg);border:1px solid var(--bd);border-radius:6px;font:12px/1.3 monospace"></textarea>
+    </details>
     <button onclick="wifiConnect()">Connect</button>
     <button class="sec" onclick="wifiScan()">Scan</button>
     <button class="sec" onclick="api('POST','/api/wifi/disconnect')">Disconnect</button>
     <button class="bad" onclick="api('POST','/api/wifi/forget')">Forget</button>
     <div class="msg" id="wmsg"></div>
-    <table><thead><tr><th>SSID</th><th>RSSI</th><th></th></tr></thead><tbody id="wscan"></tbody></table>
+    <table><thead><tr><th>SSID</th><th>RSSI</th><th>Security</th><th></th></tr></thead><tbody id="wscan"></tbody></table>
     <h2 style="margin-top:1rem">SoftAP</h2>
     <div class="row">
       <div><label>AP SSID</label><input id="apssid"/></div>
@@ -127,31 +173,46 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
 
   <section id="otp" class="card hidden">
     <h2>TOTP / HOTP</h2>
-    <table><thead><tr><th>#</th><th>Kind</th><th>Name</th><th>Code</th><th></th></tr></thead><tbody id="otpl"></tbody></table>
+    <label id="enterBox"><input type="checkbox" id="otpEnter" checked onchange="otpEnterChanged()"/> Type Enter after the code</label>
+    <p class="msg">Tap an account to type its current code over USB (and open details). Secrets are never shown. Digit keys are layout-independent; Enter is the standard HID Enter key. Accounts added before full labels were stored only keep a 15-character name — that missing text cannot be recovered. Use <b>Rename</b> to set the full issuer and account without changing the secret.</p>
+    <table><thead><tr><th>#</th><th>Kind</th><th>Issuer / account</th><th>Code</th><th></th></tr></thead><tbody id="otpl"></tbody></table>
+    <div id="otpDetail" class="hidden"></div>
 
-    <h2 style="margin-top:1rem">Scan QR (browser camera)</h2>
-    <div id="httpsHint" class="banner hidden">Firefox/Chrome block camera on plain <b>http://</b>. Open <b>https://</b> same IP (port 443), accept the LAB self-signed warning, then camera works. Or upload a QR screenshot below.</div>
-    <p class="msg">Google Authenticator <b>Transfer accounts</b> export QR, or <code>otpauth://</code>. HTTPS + autofocus; tap video to refocus.</p>
+    <h2 style="margin-top:1rem">Scan QR and other codes</h2>
+    <div id="httpsHint" class="banner hidden">This page is not a secure context (plain <b>http://</b>). Chrome and Firefox block the live camera here. Open <b>https://</b> on the same host (port 443), accept the LAB self-signed certificate, then use Open camera. Or tap <b>Take / upload photo</b> below — that uses the phone camera app and works on HTTP.</div>
+    <p class="msg">Hold the code inside the box — including very small / mini QR codes. Live scan requests the highest camera resolution and zooms the centre. Use the zoom slider for tiny codes, or <b>Capture</b> / upload a still (full-resolution, scans the whole photo). Authenticator <code>otpauth://</code> QRs can be added as accounts; any other barcode or 2D code shows the decoded text. Secrets are never shown.</p>
     <div id="qrWrap" class="hidden">
-      <video id="qrVideo" playsinline muted autoplay></video>
-      <div id="qrHint">Hold steady · tap to focus</div>
+      <div id="qrStage">
+        <video id="qrVideo" playsinline muted autoplay></video>
+        <canvas id="qrOverlay"></canvas>
+        <img id="qrStill" class="hidden" alt="Captured photo"/>
+        <div id="qrHint">Hold even tiny codes in the centre · tap to focus</div>
+      </div>
+      <div id="qrTools" class="row">
+        <div id="qrZoomBox" class="hidden"><label>Zoom</label><input type="range" id="qrZoom" min="1" max="1" step="0.1" value="1"/></div>
+        <button type="button" id="qrTorch" class="sec hidden" onclick="qrToggleTorch()">Torch</button>
+        <button type="button" id="qrTinyZoom" class="sec hidden" onclick="qrTinyZoom()">Tiny-code zoom</button>
+      </div>
     </div>
     <canvas id="qrCanvas"></canvas>
-    <button onclick="qrStart()">Open camera</button>
-    <button class="sec" onclick="qrStop()">Stop</button>
-    <label>Or upload QR image</label>
-    <input type="file" id="qrFile" accept="image/*" onchange="qrFromFile(event)"/>
-    <label>Or paste otpauth / migration URL</label>
-    <input id="qrPaste" placeholder="otpauth://… or otpauth-migration://…"/>
-    <button class="sec" onclick="qrFromPaste()">Import paste</button>
+    <button type="button" onclick="qrStart()">Open camera</button>
+    <button type="button" class="sec" id="qrCapBtn" onclick="qrCapture()" disabled>Capture</button>
+    <button type="button" class="sec hidden" id="qrRetakeBtn" onclick="qrRetake()">Retake</button>
+    <button type="button" class="sec" onclick="qrStop()">Stop</button>
+    <label>Take / upload photo (works on HTTP)</label>
+    <input type="file" id="qrFile" accept="image/*" capture="environment" onchange="qrFromFile(event)"/>
+    <label>Or paste otpauth / migration URL or decoded text</label>
+    <input id="qrPaste" placeholder="otpauth://… or any barcode text"/>
+    <button type="button" class="sec" onclick="qrFromPaste()">Import paste</button>
     <div class="msg" id="omsg"></div>
-    <div id="qrPreview" class="msg"></div>
-    <button onclick="qrImportAll()" id="qrImportBtn" class="hidden">Import all scanned</button>
+    <div id="qrResults"></div>
+    <div id="qrTextHits"></div>
 
     <h2 style="margin-top:1rem">Manual add</h2>
     <div class="row">
       <div><label>Kind</label><select id="okind"><option value="totp">TOTP</option><option value="hotp">HOTP</option></select></div>
-      <div><label>Name</label><input id="oname"/></div>
+      <div><label>Issuer</label><input id="oiss" maxlength="39" placeholder="Issuer (optional)"/></div>
+      <div><label>Account</label><input id="oname" maxlength="47" placeholder="Account name"/></div>
     </div>
     <label>Base32 secret</label><input id="osec"/>
     <label>HOTP start counter</label><input id="octr" value="0"/>
@@ -191,9 +252,11 @@ async function doLogin(){
 async function doLogout(){await api('POST','/api/logout');showLogin()}
 $$('#tabs button').forEach(b=>b.onclick=()=>{
   $$('#tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');
+  const tab=b.dataset.t;
   ['dash','wifi','ble','time','pin','otp','acct'].forEach(id=>{
-    const el=$('#'+id);if(!el)return;el.classList.toggle('hidden',id!==b.dataset.t)
+    const el=$('#'+id);if(!el)return;el.classList.toggle('hidden',id!==tab)
   });
+  if(tab!=='otp' && typeof qrStop==='function') qrStop();
 });
 function kv(el,rows){el.innerHTML=rows.map(([k,v,c])=>`<div><b>${k}</b></div><div class="${c||''}">${v}</div>`).join('')}
 async function refresh(){
@@ -213,16 +276,16 @@ async function refresh(){
     ['AP IP',(s.wifi&&s.wifi.ap_ip)||'—'],
     ['STA',(s.wifi&&s.wifi.sta_ssid)||'—'],
     ['STA IP',(s.wifi&&s.wifi.sta_ip)||'—'],
-    ['Open UI', 'http://fidokey.local  or  AP/STA IP'],
+    ['Open UI', 'https://fidokey.local (camera) or http://fidokey.local'],
     ['BLE',s.ble&&s.ble.enabled?(s.ble.advertising?'adv':'on'):'off']
   ]);
   if(s.wifi){
     kv($('#wifiStat'),[
       ['AP (always on)',s.wifi.ap_up?'yes':'no'],['AP SSID',s.wifi.ap_ssid],
-      ['AP URL','http://'+(s.wifi.ap_ip||'192.168.4.1')],
+      ['AP URL', (s.wifi.ap_ip?('https://'+s.wifi.ap_ip+'  (http also)'):'https://192.168.4.1')],
       ['STA SSID',s.wifi.sta_ssid||'—'],
-      ['STA URL',s.wifi.sta_ip?('http://'+s.wifi.sta_ip):'—'],
-      ['mDNS','http://fidokey.local'],
+      ['STA URL',s.wifi.sta_ip?('https://'+s.wifi.sta_ip+'  (http also)'):'—'],
+      ['mDNS','https://fidokey.local  (http also)'],
       ['RSSI',s.wifi.rssi||'—'],['SNTP',s.sntp?'ok':'no']
     ]);
     $('#apssid').value=s.wifi.ap_ssid||'';
@@ -256,14 +319,103 @@ async function refresh(){
   $('#pinSetBox').classList.toggle('hidden',!!s.pin_set);
   $('#pinChgBox').classList.toggle('hidden',!s.pin_set);
   const o=await api('GET','/api/otp');
+  const enter=$('#otpEnter');
+  if(enter && o.type_enter!=null) enter.checked=!!o.type_enter;
   const tb=$('#otpl');tb.innerHTML='';
+  window._otpAccounts=o.accounts||[];
   (o.accounts||[]).forEach(a=>{
     const tr=document.createElement('tr');
-    tr.innerHTML=`<td>${a.i}</td><td>${a.kind}</td><td>${a.name}</td><td>${a.code||'—'}${a.left!=null?' ('+a.left+'s)':''}${a.counter!=null?' c='+a.counter:''}</td>
-      <td>${a.kind==='HOTP'?`<button class="sec" onclick="hotpNext(${a.i})">Next</button>`:''}
-      <button class="bad" onclick="otpDel(${a.i})">Del</button></td>`;
+    tr.className='otpRow';
+    tr.dataset.i=a.i;
+    const title=otpHeading(a);
+    tr.innerHTML=`<td>${a.i}</td><td>${esc(a.kind)}</td><td class="otpName">${esc(title)}</td>`
+      +`<td class="otpCode">${esc(a.code||'—')}${a.left!=null?' ('+a.left+'s)':''}${a.counter!=null?' c='+a.counter:''}</td>`
+      +`<td>${a.kind==='HOTP'?`<button class="sec" onclick="event.stopPropagation();hotpNext(${a.i})">Next</button>`:''}`
+      +`<button class="sec" onclick="event.stopPropagation();otpType(${a.i})">Type</button>`
+      +`<button class="sec" onclick="event.stopPropagation();otpRename(${a.i})">Rename</button>`
+      +`<button class="bad" onclick="event.stopPropagation();otpDel(${a.i})">Del</button></td>`;
+    tr.onclick=()=>{ otpShowDetail(a.i); otpType(a.i); };
     tb.appendChild(tr);
   });
+}
+function otpHeading(a){
+  if(a.issuer && a.account) return a.issuer+' · '+a.account;
+  if(a.issuer) return a.issuer;
+  if(a.account) return a.account;
+  return a.name||'account';
+}
+function otpShowDetail(i){
+  const box=$('#otpDetail'); if(!box) return;
+  const a=(window._otpAccounts||[]).find(x=>x.i===i);
+  if(!a){ box.classList.add('hidden'); box.innerHTML=''; return; }
+  const rows=[
+    ['Issuer', a.issuer||'—'],
+    ['Account', a.account||a.name||'—'],
+    ['Kind', a.kind||'—'],
+    ['Digits', a.digits!=null?a.digits:6],
+    ['Period', a.kind==='HOTP'?'— (HOTP)':((a.period||30)+' s')],
+    ['Algorithm', a.algo||'SHA1'],
+    ['Code', (a.code||'—')+(a.left!=null?'  ('+a.left+'s left)':'')+(a.counter!=null?'  c='+a.counter:'')]
+  ];
+  box.classList.remove('hidden');
+  box.innerHTML='<b>Account details</b> <span class="msg">(secret is never shown)</span>'
+    +rows.map(([k,v])=>'<div class="otpDecoded"><b>'+esc(k)+':</b> '+esc(v)+'</div>').join('')
+    +'<div class="row" style="margin-top:.5rem"><button type="button" onclick="otpType('+a.i+')">Type code</button>'
+    +'<button type="button" class="sec" onclick="otpRename('+a.i+')">Rename / edit label</button>'
+    +'<button type="button" class="sec" onclick="$(\'#otpDetail\').classList.add(\'hidden\')">Close</button></div>';
+}
+function otpRename(i){
+  const box=$('#otpDetail'); if(!box) return;
+  const a=(window._otpAccounts||[]).find(x=>x.i===i);
+  if(!a){ box.classList.add('hidden'); box.innerHTML=''; return; }
+  const truncated=!a.issuer && (a.account||a.name||'').length<=15;
+  box.classList.remove('hidden');
+  box.innerHTML='<b>Rename / edit label</b> <span class="msg">(the secret is never shown or changed)</span>'
+    +(truncated?'<p class="msg">This account only has the original 15-character name stored. The rest of the label is not recoverable — type the full issuer and account here.</p>':'')
+    +'<label>Issuer</label><input id="renIssuer" value="'+esc(a.issuer||'')+'" maxlength="39" placeholder="Issuer (e.g. Google)"/>'
+    +'<label>Account</label><input id="renAccount" value="'+esc(a.account||a.name||'')+'" maxlength="47" placeholder="Account (e.g. user@example.com)"/>'
+    +'<div class="row" style="margin-top:.5rem"><button type="button" onclick="otpSaveLabel('+a.i+')">Save label</button>'
+    +'<button type="button" class="sec" onclick="otpShowDetail('+a.i+')">Cancel</button></div>';
+}
+async function otpSaveLabel(i){
+  const issuer=($('#renIssuer')?$('#renIssuer').value:'').trim();
+  const account=($('#renAccount')?$('#renAccount').value:'').trim();
+  if(!issuer && !account){ $('#omsg').textContent='Enter an issuer or account name.'; return; }
+  $('#omsg').textContent='Saving label…';
+  try{
+    const j=await api('POST','/api/otp/label',{i,issuer,account});
+    if(!j.ok){ $('#omsg').textContent='Rename failed'; return; }
+    $('#omsg').textContent='Label updated (secret unchanged).';
+    await refresh();
+    otpShowDetail(i);
+  }catch(e){ $('#omsg').textContent='Rename failed'; }
+}
+async function otpType(i){
+  $('#omsg').textContent='Typing…';
+  try{
+    const j=await api('POST','/api/otp/type',{i});
+    $('#omsg').textContent=j.ok?'Typed over USB (if the host focused a field).':'Type failed: '+(j.error||'busy or USB unplugged');
+  }catch(e){ $('#omsg').textContent='Type failed'; }
+}
+async function otpEnterChanged(){
+  const on=$('#otpEnter')?$('#otpEnter').checked:true;
+  try{ await api('POST','/api/otp/enter',{on}); }catch(e){}
+}
+function authLabel(a){
+  const m={0:'Open',1:'WEP',2:'WPA',3:'WPA2',4:'WPA/WPA2',5:'WPA2-Enterprise',6:'WPA3',7:'WPA2/WPA3',11:'WPA3-Ent-192',16:'WPA3-Enterprise',17:'WPA2/WPA3-Enterprise',18:'WPA-Enterprise'};
+  return m[a]||(a?'Auth '+a:'Open');
+}
+function isEnterpriseAuth(a){ return a===5||a===11||a===16||a===17||a===18; }
+function wifiTypeChanged(){
+  const ent=$('#wtype').value==='enterprise';
+  if(ent) $('#wadv').open=true;
+}
+function useAp(ssid, auth){
+  $('#wssid').value=ssid;
+  if(isEnterpriseAuth(auth)) { $('#wtype').value='enterprise'; $('#wadv').open=true; }
+  else if(auth===0) $('#wtype').value='open';
+  else if(auth===1) $('#wtype').value='wep';
+  else $('#wtype').value='psk';
 }
 async function wifiScan(){
   $('#wmsg').textContent='Scanning…';
@@ -272,15 +424,36 @@ async function wifiScan(){
   const tb=$('#wscan');tb.innerHTML='';
   (j.aps||[]).forEach(a=>{
     const tr=document.createElement('tr');
-    tr.innerHTML=`<td>${a.ssid}</td><td>${a.rssi}</td><td><button class="sec" onclick="$('#wssid').value='${a.ssid.replace(/'/g,"\\'")}'">Use</button></td>`;
+    const ssid=String(a.ssid||'').replace(/'/g,"\\'");
+    const label=a.enterprise||isEnterpriseAuth(a.auth)?'802.1X / '+authLabel(a.auth):authLabel(a.auth);
+    tr.innerHTML=`<td>${a.ssid||''}</td><td>${a.rssi}</td><td>${label}</td><td><button class="sec" onclick="useAp('${ssid}',${a.auth||0})">Use</button></td>`;
     tb.appendChild(tr);
   });
 }
 async function wifiConnect(){
-  const j=await api('POST','/api/wifi/connect',{ssid:$('#wssid').value,pass:$('#wpass').value});
+  const type=$('#wtype').value;
+  const body={
+    ssid:$('#wssid').value,
+    pass:$('#wpass').value,
+    username:$('#wuser').value,
+    identity:$('#wuser').value,
+    anonymous:$('#wanon').value,
+    eap:$('#weap').value,
+    phase2:$('#wph2').value,
+    enterprise:type==='enterprise',
+    hidden:$('#whidden').checked,
+    validate:$('#wvalidate').checked,
+    ca:$('#wca').value
+  };
+  if(type==='open') body.auth=0;
+  if(type==='wep') body.auth=1;
+  if(type==='psk') body.auth=4;
+  if(type==='enterprise') body.auth=5;
+  const j=await api('POST','/api/wifi/connect',body);
   $('#wmsg').textContent=j.ok?'Connecting…':(j.error||'fail');
   setTimeout(refresh,2000);
 }
+
 async function apSave(){
   const j=await api('POST','/api/wifi/ap',{ssid:$('#apssid').value,pass:$('#appass').value,enable:$('#apen').checked});
   $('#wmsg').textContent=j.ok?'AP saved':(j.error||'fail');refresh();
@@ -302,7 +475,7 @@ async function pinChange(){
   $('#pmsg').textContent=j.ok?'Changed':(j.error||'fail');refresh();
 }
 async function otpAdd(){
-  const j=await api('POST','/api/otp/add',{kind:$('#okind').value,name:$('#oname').value,secret:$('#osec').value,counter:parseInt($('#octr').value||'0',10)});
+  const j=await api('POST','/api/otp/add',{kind:$('#okind').value,name:$('#oname').value,issuer:($('#oiss')&&$('#oiss').value)||'',account:$('#oname').value,secret:$('#osec').value,counter:parseInt($('#octr').value||'0',10),digits:6,period:30});
   $('#omsg').textContent=j.ok?'Added':(j.error||'fail');refresh();
 }
 async function otpDel(i){await api('POST','/api/otp/del',{i});refresh()}
@@ -316,14 +489,16 @@ async function acctPass(){
 }
 
 /* ---- QR / Google Authenticator migration ---- */
-let qrStream=null, qrTimer=null, qrPending=[], qrSeen={};
+let qrStream=null, qrRaf=0, qrBusy=false, qrPaused=false, qrLastTs=0, qrTorchOn=false;
+let qrPending=[], qrSeen={}, qrTextHits=[];
+let qrZxReady=false, qrZxLoading=null, qrLiveRoi=0, qrZxWorker=null, qrZxJob=0, qrZxMain=false;
+let qrBd=null, qrBdTried=false;
+const qrWork=document.createElement('canvas');
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function b32enc(bytes){
   const A='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
   let out='', bits=0, val=0;
-  for(const b of bytes){
-    val=(val<<8)|b; bits+=8;
-    while(bits>=5){ out+=A[(val>>(bits-5))&31]; bits-=5; }
-  }
+  for(const b of bytes){ val=(val<<8)|b; bits+=8; while(bits>=5){ out+=A[(val>>(bits-5))&31]; bits-=5; } }
   if(bits>0) out+=A[(val<<(5-bits))&31];
   return out;
 }
@@ -338,7 +513,7 @@ function pbReadVarint(buf,i){
   let x=0,s=0; for(;;){ const b=buf[i++]; x|=(b&127)<<s; if(b<128) return [x>>>0,i]; s+=7; if(s>35) throw 0; }
 }
 function pbSkip(buf,i,wt){
-  if(wt===0){ return pbReadVarint(buf,i)[1]; }
+  if(wt===0) return pbReadVarint(buf,i)[1];
   if(wt===1) return i+8; if(wt===5) return i+4;
   if(wt===2){ const [n,j]=pbReadVarint(buf,i); return j+n; }
   throw 0;
@@ -360,8 +535,9 @@ function parseOtpParams(buf){
     } else i=pbSkip(buf,i,wt);
   }
   if(!secret||!secret.length) return null;
-  const label=(issuer?issuer+':':'')+(name||'otp');
-  return {kind: type===1?'hotp':'totp', name: label.slice(0,15), secret:b32enc(secret), counter};
+  const account=name||'otp';
+  const label=(issuer?issuer+':':'')+account;
+  return {kind:type===1?'hotp':'totp', name:account||label, issuer, account, secret:b32enc(secret), counter};
 }
 function parseMigration(url){
   const q=url.indexOf('data='); if(q<0) return [];
@@ -384,12 +560,16 @@ function parseOtpauth(url){
     const u=new URL(url);
     if(u.protocol!=='otpauth:') return [];
     const kind=(u.host||'totp').toLowerCase()==='hotp'?'hotp':'totp';
-    let name=decodeURIComponent((u.pathname||'').replace(/^\//,''))||'otp';
-    name=name.slice(0,15);
+    let path=decodeURIComponent((u.pathname||'').replace(/^\//,''))||'otp';
+    let issuer=u.searchParams.get('issuer')||'';
+    let account=path;
+    const colon=path.indexOf(':');
+    if(colon>0){ if(!issuer) issuer=path.slice(0,colon); account=path.slice(colon+1); }
+    const name=(account||issuer||'otp');
     const secret=(u.searchParams.get('secret')||'').replace(/\s/g,'').toUpperCase();
     if(!secret) return [];
     const counter=parseInt(u.searchParams.get('counter')||'0',10)||0;
-    return [{kind,name,secret,counter}];
+    return [{kind,name,issuer,account,secret,counter}];
   }catch(e){ return []; }
 }
 function parseQrText(text){
@@ -397,7 +577,22 @@ function parseQrText(text){
   if(!text) return [];
   if(text.startsWith('otpauth-migration://')) return parseMigration(text);
   if(text.startsWith('otpauth://')) return parseOtpauth(text);
+  /* Some apps wrap the URI in text or add a prefix */
+  const i=text.indexOf('otpauth://');
+  const j=text.indexOf('otpauth-migration://');
+  if(j>=0) return parseMigration(text.slice(j).split(/\s/)[0]);
+  if(i>=0) return parseOtpauth(text.slice(i).split(/\s/)[0]);
   return [];
+}
+function qrAccountLabel(a){
+  if(a.issuer && a.account) return a.issuer+' · '+a.account;
+  return a.name||'account';
+}
+function qrRenderResults(){
+  const box=$('#qrResults'); if(!box) return;
+  if(!qrPending.length){ box.innerHTML=''; return; }
+  box.innerHTML=qrPending.map((a,i)=>'<div class="qrHit"><div><b>'+esc(qrAccountLabel(a))+'</b> <span class="msg">'+esc((a.kind||'totp').toUpperCase())+'</span></div><button type="button" onclick="qrAddOne('+i+')">Add</button></div>').join('')
+    +(qrPending.length>1?'<button type="button" onclick="qrImportAll()">Add all</button>':'');
 }
 function qrQueue(accounts){
   let n=0;
@@ -407,72 +602,445 @@ function qrQueue(accounts){
     qrSeen[key]=1; qrPending.push(a); n++;
   }
   if(n){
-    $('#qrPreview').textContent=qrPending.length+' account(s) ready: '+qrPending.map(a=>a.name).join(', ');
-    $('#qrImportBtn').classList.remove('hidden');
-    $('#omsg').textContent='Scanned +'+n;
+    qrRenderResults();
+    $('#omsg').textContent='Decoded '+n+' account'+(n>1?'s':'')+' — review and tap Add. Secret is not shown.';
   }
+  return n;
 }
 async function ensureJsQR(){
   if(window.jsQR) return true;
   await new Promise((res,rej)=>{
     const s=document.createElement('script');
-    s.src='/jsQR.min.js'; s.onload=()=>res(); s.onerror=()=>rej(new Error('jsQR load fail'));
+    s.src='/jsQR.min.js?v=3.1.8'; s.onload=()=>res(); s.onerror=()=>rej(new Error('jsQR load fail'));
     document.head.appendChild(s);
   });
   return !!window.jsQR;
 }
-function qrDecodeCanvas(c){
-  const ctx=c.getContext('2d',{willReadFrequently:true});
-  const img=ctx.getImageData(0,0,c.width,c.height);
-  if(window.jsQR){
-    const r=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});
-    return r&&r.data?r.data:null;
+function qrFormatLabel(fmt){
+  const map={qr_code:'QR Code',QRCode:'QR Code',MicroQRCode:'Micro QR',RMQRCode:'rMQR',micro_qr:'Micro QR',rmqr:'rMQR',
+    data_matrix:'Data Matrix',DataMatrix:'Data Matrix',aztec:'Aztec',Aztec:'Aztec',AztecCode:'Aztec',
+    pdf417:'PDF417',PDF417:'PDF417',MicroPDF417:'Micro PDF417',MaxiCode:'MaxiCode',maxi_code:'MaxiCode',
+    code_128:'Code 128',Code128:'Code 128',code_39:'Code 39',Code39:'Code 39',code_93:'Code 93',Code93:'Code 93',
+    codabar:'Codabar',Codabar:'Codabar',itf:'ITF',ITF:'ITF',ITF14:'ITF-14',
+    ean_13:'EAN-13',EAN13:'EAN-13',ean_8:'EAN-8',EAN8:'EAN-8',upc_a:'UPC-A',UPCA:'UPC-A',upc_e:'UPC-E',UPCE:'UPC-E',
+    DataBar:'DataBar',ISBN:'ISBN'};
+  return map[fmt]||fmt||'Code';
+}
+function qrGetBd(){
+  if(qrBdTried) return qrBd;
+  qrBdTried=true;
+  if(!('BarcodeDetector' in window)) return qrBd=null;
+  const want=['aztec','code_128','code_39','code_93','codabar','data_matrix','ean_13','ean_8','itf','pdf417','qr_code','upc_a','upc_e'];
+  const extra=['micro_qr','rmqr','maxi_code'];
+  /* getSupportedFormats is async; start with a broad list, then widen if the UA reports more. */
+  try{ qrBd=new BarcodeDetector({formats:want}); }
+  catch(e){
+    try{ qrBd=new BarcodeDetector(); }
+    catch(e2){ qrBd=null; }
   }
+  if(typeof BarcodeDetector.getSupportedFormats==='function'){
+    BarcodeDetector.getSupportedFormats().then(sup=>{
+      const list=want.concat(extra).filter(f=>!sup||!sup.length||sup.includes(f));
+      try{ if(list.length) qrBd=new BarcodeDetector({formats:list}); }catch(e){}
+    }).catch(()=>{});
+  }
+  return qrBd;
+}
+const ZX_VER='3.1.8';
+function qrAsset(path){ return path+'?v='+ZX_VER; }
+function qrOtpVisible(){
+  const el=$('#otp');
+  return !!(el && !el.classList.contains('hidden') && !document.hidden);
+}
+function qrStopWorker(){ /* keep the worker around once loaded so WASM stays cached */ }
+async function ensureZXing(){
+  if(qrZxReady) return true;
+  if(qrZxLoading) return qrZxLoading;
+  qrZxLoading=(async()=>{
+    /* Prefer a Web Worker so tryHarder WASM does not freeze the UI thread. */
+    if(typeof Worker==='function'){
+      const src="self.window=self;self.importScripts('"+qrAsset('/zxing-reader.js')+"');\n"+
+        "const locate=(path,prefix)=>path&&String(path).endsWith('.wasm')?'"+qrAsset('/zxing_reader.wasm')+"':(prefix||'')+path;\n"+
+        "let boot=null;\n"+
+        "function start(){if(!boot) boot=self.ZXingWASM.prepareZXingModule({fireImmediately:true,overrides:{locateFile:locate}});return boot;}\n"+
+        "self.onmessage=async(ev)=>{const d=ev.data||{};try{await start();if(d.op==='init'){self.postMessage({op:'ready'});return;}"+
+        "if(d.op==='read'){const img=new ImageData(new Uint8ClampedArray(d.buf),d.w,d.h);"+
+        "const res=await self.ZXingWASM.readBarcodes(img,d.opts||{});"+
+        "const hit=res&&res[0]&&res[0].text&&res[0].isValid!==false?{text:res[0].text,format:res[0].format,position:res[0].position}:null;"+
+        "self.postMessage({op:'result',id:d.id,hit:hit});}}catch(e){self.postMessage({op:d.op==='init'?'error':'result',id:d.id,hit:null});}};\n";
+      const blob=new Blob([src],{type:'application/javascript'});
+      const w=new Worker(URL.createObjectURL(blob));
+      await new Promise((res,rej)=>{
+        const to=setTimeout(()=>rej(new Error('zxing worker timeout')),20000);
+        w.onmessage=(ev)=>{ if(ev.data&&ev.data.op==='ready'){ clearTimeout(to); res(); } if(ev.data&&ev.data.op==='error'){ clearTimeout(to); rej(new Error('zxing worker')); } };
+        w.onerror=(e)=>{ clearTimeout(to); rej(e); };
+        w.postMessage({op:'init'});
+      });
+      qrZxWorker=w;
+      qrZxReady=true;
+      return true;
+    }
+    /* Fallback: main-thread ZXing (throttled by the live loop). */
+    if(!window.ZXingWASM){
+      await new Promise((res,rej)=>{
+        const s=document.createElement('script');
+        s.src=qrAsset('/zxing-reader.js');
+        s.onload=()=>res();
+        s.onerror=()=>rej(new Error('zxing load fail'));
+        document.head.appendChild(s);
+      });
+    }
+    const zx=window.ZXingWASM;
+    if(!zx||!zx.prepareZXingModule) throw new Error('zxing missing');
+    await zx.prepareZXingModule({
+      fireImmediately:true,
+      overrides:{ locateFile:(path,prefix)=>path&&path.endsWith('.wasm')?qrAsset('/zxing_reader.wasm'):(prefix||'')+path }
+    });
+    qrZxMain=true;
+    qrZxReady=true;
+    return true;
+  })();
+  try{ return await qrZxLoading; }
+  catch(e){ qrZxLoading=null; qrZxReady=false; qrZxWorker=null; return false; }
+}
+function qrLocFromZxing(pos){
+  if(!pos||!pos.topLeft) return null;
+  return {tl:pos.topLeft,tr:pos.topRight,br:pos.bottomRight,bl:pos.bottomLeft};
+}
+async function qrDetectZxing(pack, opts){
+  if(!(await ensureZXing())) return null;
+  const options=Object.assign({
+    tryHarder:true, tryRotate:true, tryInvert:true, tryDownscale:true,
+    maxNumberOfSymbols:8, formats:[]
+  }, opts||{});
+  try{
+    if(qrZxWorker){
+      const id=++qrZxJob;
+      const buf=pack.img.data.buffer.slice(0); /* copy so the canvas buffer stays usable */
+      const hit=await new Promise((res)=>{
+        const to=setTimeout(()=>res(null), 4000);
+        const onmsg=(ev)=>{
+          if(!ev.data||ev.data.op!=='result'||ev.data.id!==id) return;
+          qrZxWorker.removeEventListener('message', onmsg);
+          clearTimeout(to);
+          res(ev.data.hit||null);
+        };
+        qrZxWorker.addEventListener('message', onmsg);
+        qrZxWorker.postMessage({op:'read',id,buf,w:pack.img.width,h:pack.img.height,opts:options},[buf]);
+      });
+      if(!hit||!hit.text) return null;
+      return {text:hit.text, format:hit.format||'Unknown', loc:qrLocFromZxing(hit.position)};
+    }
+    const res=await ZXingWASM.readBarcodes(pack.img, options);
+    if(res&&res.length){
+      const r=res[0];
+      if(!r||r.isValid===false||!r.text) return null;
+      return {text:r.text, format:r.format||'Unknown', loc:qrLocFromZxing(r.position)};
+    }
+  }catch(e){}
   return null;
 }
-function qrTryDraw(bmp,sx,sy,sw,sh,dw,dh){
-  const c=$('#qrCanvas');
+function qrMapLoc(loc, ox,oy,sx,sy){
+  if(!loc) return null;
+  const pt=p=>({x:ox+p.x*sx, y:oy+p.y*sy});
+  if(loc.topLeftCorner) return {
+    tl:pt(loc.topLeftCorner), tr:pt(loc.topRightCorner),
+    br:pt(loc.bottomRightCorner), bl:pt(loc.bottomLeftCorner)
+  };
+  if(loc.topLeft) return {tl:pt(loc.topLeft),tr:pt(loc.topRight),br:pt(loc.bottomRight),bl:pt(loc.bottomLeft)};
+  if(loc.tl) return {tl:pt(loc.tl),tr:pt(loc.tr),br:pt(loc.br),bl:pt(loc.bl)};
+  return null;
+}
+function qrJsQR(data,w,h){
+  if(!window.jsQR||!data||w<16||h<16) return null;
+  try{
+    const r=jsQR(data,w,h,{inversionAttempts:'attemptBoth'});
+    if(r&&r.data) return {text:r.data, format:'QRCode', loc:r.location};
+  }catch(e){}
+  return null;
+}
+function qrGray(img){
+  const d=img.data, n=img.width*img.height, g=new Uint8ClampedArray(n);
+  for(let i=0,j=0;i<d.length;i+=4,j++) g[j]=(d[i]*77+d[i+1]*150+d[i+2]*29)>>8;
+  return g;
+}
+function qrStretch(g){
+  let mn=255,mx=0;
+  for(let i=0;i<g.length;i++){ const v=g[i]; if(v<mn)mn=v; if(v>mx)mx=v; }
+  const out=new Uint8ClampedArray(g.length);
+  if(mx<=mn){ out.set(g); return out; }
+  const s=255/(mx-mn);
+  for(let i=0;i<g.length;i++) out[i]=(g[i]-mn)*s;
+  return out;
+}
+function qrSharpen(g,w,h){
+  const out=new Uint8ClampedArray(g.length);
+  out.set(g);
+  for(let y=1;y<h-1;y++){
+    for(let x=1;x<w-1;x++){
+      const i=y*w+x;
+      const v=g[i]*5-g[i-1]-g[i+1]-g[i-w]-g[i+w];
+      out[i]=v<0?0:v>255?255:v;
+    }
+  }
+  return out;
+}
+function qrOtsu(g){
+  const hist=new Uint32Array(256);
+  for(let i=0;i<g.length;i++) hist[g[i]]++;
+  const total=g.length;
+  let sum=0; for(let i=0;i<256;i++) sum+=i*hist[i];
+  let wB=0, sumB=0, best=0, thr=127;
+  for(let t=0;t<256;t++){
+    wB+=hist[t]; if(!wB) continue;
+    const wF=total-wB; if(!wF) break;
+    sumB+=t*hist[t];
+    const mB=sumB/wB, mF=(sum-sumB)/wF;
+    const v=wB*wF*(mB-mF)*(mB-mF);
+    if(v>best){ best=v; thr=t; }
+  }
+  const out=new Uint8ClampedArray(g.length);
+  for(let i=0;i<g.length;i++) out[i]=g[i]>thr?255:0;
+  return out;
+}
+function qrAdaptive(g,w,h){
+  const integ=new Float64Array((w+1)*(h+1));
+  for(let y=1;y<=h;y++){
+    let row=0;
+    for(let x=1;x<=w;x++){
+      row+=g[(y-1)*w+(x-1)];
+      integ[y*(w+1)+x]=integ[(y-1)*(w+1)+x]+row;
+    }
+  }
+  const win=Math.max(8, (Math.min(w,h)>>3)|1), half=win>>1, C=7;
+  const out=new Uint8ClampedArray(g.length);
+  for(let y=0;y<h;y++){
+    const y0=Math.max(0,y-half), y1=Math.min(h-1,y+half);
+    for(let x=0;x<w;x++){
+      const x0=Math.max(0,x-half), x1=Math.min(w-1,x+half);
+      const area=(x1-x0+1)*(y1-y0+1);
+      const s=integ[(y1+1)*(w+1)+(x1+1)]-integ[y0*(w+1)+(x1+1)]-integ[(y1+1)*(w+1)+x0]+integ[y0*(w+1)+x0];
+      out[y*w+x]=g[y*w+x]<(s/area-C)?0:255;
+    }
+  }
+  return out;
+}
+function qrGrayRGBA(g,w,h,inv){
+  const img=new ImageData(w,h), d=img.data;
+  for(let i=0,j=0;i<g.length;i++,j+=4){
+    const v=inv?255-g[i]:g[i];
+    d[j]=d[j+1]=d[j+2]=v; d[j+3]=255;
+  }
+  return img;
+}
+function qrDrawSource(src,sx,sy,sw,sh,maxEdge,minEdge){
+  sw=Math.max(1,Math.floor(sw)); sh=Math.max(1,Math.floor(sh));
+  let dw=sw, dh=sh;
+  let edge=Math.max(dw,dh);
+  if(minEdge && edge<minEdge){ const k=minEdge/edge; dw=Math.max(16,Math.round(dw*k)); dh=Math.max(16,Math.round(dh*k)); edge=Math.max(dw,dh); }
+  if(maxEdge && edge>maxEdge){ const k=maxEdge/edge; dw=Math.max(16,Math.round(dw*k)); dh=Math.max(16,Math.round(dh*k)); }
+  const c=qrWork;
   c.width=dw; c.height=dh;
-  const ctx=c.getContext('2d',{willReadFrequently:true});
-  ctx.drawImage(bmp,sx,sy,sw,sh,0,0,dw,dh);
-  return qrDecodeCanvas(c);
+  const ctx=c.getContext('2d',{willReadFrequently:true,alpha:false});
+  ctx.imageSmoothingEnabled=true;
+  ctx.drawImage(src,sx,sy,sw,sh,0,0,dw,dh);
+  return {c,ctx,img:ctx.getImageData(0,0,dw,dh),dw,dh,sx,sy,sw,sh};
 }
-async function qrDetectBitmap(bmp){
-  await ensureJsQR();
-  const w=bmp.width||bmp.videoWidth||640;
-  const h=bmp.height||bmp.videoHeight||480;
-  if(!w||!h) return null;
-  /* full frame */
-  let text=qrTryDraw(bmp,0,0,w,h,w,h);
-  if(text) return text;
-  /* center crop — dense Google Auth migration QRs */
-  const cw=Math.floor(w*0.72), ch=Math.floor(h*0.72);
-  const sx=Math.floor((w-cw)/2), sy=Math.floor((h-ch)/2);
-  text=qrTryDraw(bmp,sx,sy,cw,ch,Math.min(cw,1000),Math.min(ch,1000));
-  if(text) return text;
-  /* tighter crop */
-  const cw2=Math.floor(w*0.5), ch2=Math.floor(h*0.5);
-  const sx2=Math.floor((w-cw2)/2), sy2=Math.floor((h-ch2)/2);
-  text=qrTryDraw(bmp,sx2,sy2,cw2,ch2,Math.min(cw2,900),Math.min(ch2,900));
-  if(text) return text;
-  if('BarcodeDetector' in window){
-    try{
-      const bd=new BarcodeDetector({formats:['qr_code']});
-      const codes=await bd.detect(bmp);
-      if(codes.length) return codes[0].rawValue||null;
-    }catch(e){}
+function qrTryJsQRVariants(pack, variants){
+  const {img,dw,dh}=pack;
+  let hit=qrJsQR(img.data,dw,dh);
+  if(hit) return hit;
+  if(!variants) return null;
+  const gray=qrGray(img);
+  const ops=[];
+  if(variants.stretch!==false) ops.push(qrStretch(gray));
+  if(variants.sharp) ops.push(qrSharpen(qrStretch(gray),dw,dh));
+  if(variants.otsu) ops.push(qrOtsu(qrStretch(gray)));
+  if(variants.adapt) ops.push(qrAdaptive(qrStretch(gray),dw,dh));
+  for(const g of ops){
+    hit=qrJsQR(qrGrayRGBA(g,dw,dh,false).data,dw,dh);
+    if(hit) return hit;
+    hit=qrJsQR(qrGrayRGBA(g,dw,dh,true).data,dw,dh);
+    if(hit) return hit;
   }
   return null;
+}
+async function qrDetectBarcode(src){
+  const bd=qrGetBd();
+  if(!bd) return null;
+  try{
+    const codes=await bd.detect(src);
+    if(codes&&codes.length){
+      const c=codes[0];
+      if(!c.rawValue) return null;
+      let loc=null;
+      if(c.cornerPoints&&c.cornerPoints.length>=4){
+        const p=c.cornerPoints;
+        loc={tl:p[0],tr:p[1],br:p[2],bl:p[3]};
+      }
+      return {text:c.rawValue, format:c.format||'Unknown', loc};
+    }
+  }catch(e){}
+  return null;
+}
+function qrMapped(hit,x,y,sw,sh,pack){
+  if(!hit) return null;
+  hit.map={ox:x,oy:y,sx:sw/pack.dw,sy:sh/pack.dh};
+  return hit;
+}
+async function qrDetectLive(src,w,h){
+  let hit=await qrDetectBarcode(src);
+  if(hit){ hit.map={ox:0,oy:0,sx:1,sy:1}; return hit; }
+  const side=Math.min(w,h);
+  const rois=[
+    {x:0,y:0,w:w,h:h,max:960,min:0},
+    {x:(w-side*0.5)/2,y:(h-side*0.5)/2,w:side*0.5,h:side*0.5,max:1200,min:1000},
+    {x:(w-side/3)/2,y:(h-side/3)/2,w:side/3,h:side/3,max:1200,min:1100},
+    {x:(w-side*0.25)/2,y:(h-side*0.25)/2,w:side*0.25,h:side*0.25,max:1200,min:1100}
+  ];
+  const order=[0, 1+(qrLiveRoi%3)];
+  qrLiveRoi++;
+  const zx=await ensureZXing();
+  for(const idx of order){
+    const r=rois[idx];
+    const pack=qrDrawSource(src,r.x,r.y,r.w,r.h,r.max,r.min);
+    if(zx){
+      hit=await qrDetectZxing(pack,{maxNumberOfSymbols:4});
+      if(hit) return qrMapped(hit,r.x,r.y,r.w,r.h,pack);
+    }
+  }
+  await ensureJsQR();
+  const tight=rois[1+((qrLiveRoi+2)%3)];
+  const pack=qrDrawSource(src,tight.x,tight.y,tight.w,tight.h,tight.max,tight.min);
+  hit=qrTryJsQRVariants(pack,{stretch:true,sharp:true});
+  if(hit) return qrMapped(hit,tight.x,tight.y,tight.w,tight.h,pack);
+  return null;
+}
+function qrTiles(w,h){
+  const out=[{x:0,y:0,w:w,h:h,max:2200,min:0}];
+  function grid(frac, overlap, maxE, minE){
+    const tw=Math.max(32,Math.floor(w*frac)), th=Math.max(32,Math.floor(h*frac));
+    const stepX=Math.max(16,Math.floor(tw*(1-overlap)));
+    const stepY=Math.max(16,Math.floor(th*(1-overlap)));
+    for(let y=0;y<h;y+=stepY){
+      const y0=Math.min(y, Math.max(0,h-th));
+      for(let x=0;x<w;x+=stepX){
+        const x0=Math.min(x, Math.max(0,w-tw));
+        out.push({x:x0,y:y0,w:Math.min(tw,w-x0),h:Math.min(th,h-y0),max:maxE,min:minE});
+        if(x0+tw>=w) break;
+      }
+      if(y0+th>=h) break;
+    }
+  }
+  grid(0.5, 0.25, 1600, 0);
+  grid(1/3, 0.25, 1400, 1000);
+  grid(0.25, 0.2, 1200, 1000);
+  return out;
+}
+async function qrDetectHeavy(src){
+  const w=src.width||src.videoWidth||src.naturalWidth||0;
+  const h=src.height||src.videoHeight||src.naturalHeight||0;
+  if(!w||!h) return null;
+  let hit=await qrDetectBarcode(src);
+  if(hit) return hit;
+  const tiles=qrTiles(w,h);
+  if(await ensureZXing()){
+    for(const cr of tiles){
+      const pack=qrDrawSource(src,cr.x,cr.y,cr.w,cr.h,cr.max,cr.min);
+      hit=await qrDetectZxing(pack,{maxNumberOfSymbols:8});
+      if(hit) return qrMapped(hit,cr.x,cr.y,cr.w,cr.h,pack);
+      await new Promise(r=>setTimeout(r,0));
+    }
+  }
+  await ensureJsQR();
+  const variants={stretch:true,sharp:true,otsu:true,adapt:true};
+  for(const cr of tiles){
+    const pack=qrDrawSource(src,cr.x,cr.y,cr.w,cr.h,cr.max||Math.max(cr.w,cr.h),cr.min||0);
+    hit=qrTryJsQRVariants(pack,variants);
+    if(hit) return qrMapped(hit,cr.x,cr.y,cr.w,cr.h,pack);
+    await new Promise(r=>setTimeout(r,0));
+  }
+  return null;
+}
+function qrOverlayResize(){
+  const v=$('#qrVideo'), ov=$('#qrOverlay'); if(!v||!ov) return;
+  const w=v.clientWidth, h=v.clientHeight;
+  if(!w||!h) return;
+  const d=window.devicePixelRatio||1;
+  if(ov.width!==Math.round(w*d)||ov.height!==Math.round(h*d)){
+    ov.width=Math.round(w*d); ov.height=Math.round(h*d);
+  }
+  ov.style.width=w+'px'; ov.style.height=h+'px';
+}
+function qrDrawOverlay(hit,vw,vh){
+  const ov=$('#qrOverlay'); if(!ov) return;
+  qrOverlayResize();
+  const ctx=ov.getContext('2d');
+  const W=ov.width, H=ov.height;
+  ctx.clearRect(0,0,W,H);
+  const box=Math.min(W,H)*0.72, x=(W-box)/2, y=(H-box)/2;
+  ctx.strokeStyle='rgba(255,255,255,.85)';
+  ctx.lineWidth=Math.max(2,W/180);
+  ctx.setLineDash([10,8]);
+  ctx.strokeRect(x,y,box,box);
+  ctx.setLineDash([]);
+  if(!hit||!hit.loc||!vw||!vh) return;
+  let loc=hit.loc;
+  if(hit.map){
+    const m=hit.map, pt=p=>({x:m.ox+p.x*m.sx, y:m.oy+p.y*m.sy});
+    if(loc.tl) loc={tl:pt(loc.tl),tr:pt(loc.tr),br:pt(loc.br),bl:pt(loc.bl)};
+    else if(loc.topLeftCorner) loc=qrMapLoc(loc,m.ox,m.oy,m.sx,m.sy);
+  }else if(loc.topLeftCorner) loc=qrMapLoc(loc,0,0,1,1);
+  if(!loc||!loc.tl) return;
+  const sx=W/vw, sy=H/vh;
+  const P=[loc.tl,loc.tr,loc.br,loc.bl].map(p=>({x:p.x*sx,y:p.y*sy}));
+  ctx.strokeStyle='#3ecf8e';
+  ctx.lineWidth=Math.max(3,W/120);
+  const tick=Math.min(W,H)*0.06;
+  function corner(a,b,c){
+    const v1={x:b.x-a.x,y:b.y-a.y}, v2={x:c.x-a.x,y:c.y-a.y};
+    const n1=Math.hypot(v1.x,v1.y)||1, n2=Math.hypot(v2.x,v2.y)||1;
+    ctx.beginPath();
+    ctx.moveTo(a.x+v1.x/n1*tick,a.y+v1.y/n1*tick);
+    ctx.lineTo(a.x,a.y);
+    ctx.lineTo(a.x+v2.x/n2*tick,a.y+v2.y/n2*tick);
+    ctx.stroke();
+  }
+  corner(P[0],P[1],P[3]); corner(P[1],P[0],P[2]);
+  corner(P[2],P[1],P[3]); corner(P[3],P[0],P[2]);
+}
+function qrRenderTextHits(){
+  const box=$('#qrTextHits'); if(!box) return;
+  if(!qrTextHits.length){ box.innerHTML=''; return; }
+  box.innerHTML=qrTextHits.map((h,i)=>'<div class="qrHit qrTextHit"><div><b>'+esc(h.format)+'</b><pre class="qrDecoded">'+esc(h.text)+'</pre></div><button type="button" class="sec" onclick="qrCopyText('+i+')">Copy</button></div>').join('');
+}
+async function qrCopyText(i){
+  const h=qrTextHits[i]; if(!h) return;
+  try{ await navigator.clipboard.writeText(h.text); $('#omsg').textContent='Copied '+h.format+' text'; }
+  catch(e){ $('#omsg').textContent='Select and copy the decoded text'; }
+}
+function qrShowText(hit){
+  const fmt=qrFormatLabel(hit.format||'Unknown');
+  const key='text|'+fmt+'|'+hit.text;
+  if(qrSeen[key]) return 0;
+  qrSeen[key]=1;
+  qrTextHits.push({format:fmt, text:hit.text});
+  qrRenderTextHits();
+  $('#omsg').textContent='Decoded '+fmt+' (not an otpauth account).';
+  return 1;
+}
+function qrAcceptHit(hit){
+  if(!hit||!hit.text) return 0;
+  const acc=parseQrText(hit.text);
+  if(acc.length) return qrQueue(acc);
+  return qrShowText(hit);
 }
 async function qrHandleText(text){
-  const acc=parseQrText(text);
-  if(!acc.length){ $('#omsg').textContent='QR not otpauth / migration'; return; }
-  qrQueue(acc);
+  return qrAcceptHit({text:text, format:'Text'});
 }
+function qrTrack(){ return qrStream&&qrStream.getVideoTracks()[0]; }
 async function qrApplyFocus(point){
-  if(!qrStream) return;
-  const track=qrStream.getVideoTracks()[0];
-  if(!track) return;
+  const track=qrTrack(); if(!track) return;
   const caps=track.getCapabilities?track.getCapabilities():{};
   const adv=[];
   if(caps.focusMode&&caps.focusMode.includes('continuous')) adv.push({focusMode:'continuous'});
@@ -483,17 +1051,47 @@ async function qrApplyFocus(point){
     const x=Math.min(1,Math.max(0,(point.clientX-r.left)/r.width));
     const y=Math.min(1,Math.max(0,(point.clientY-r.top)/r.height));
     adv.push({pointsOfInterest:[{x,y}]});
+    if(caps.focusMode&&caps.focusMode.includes('single-shot')) adv.push({focusMode:'single-shot'});
   }
   try{
     if(adv.length) await track.applyConstraints({advanced:adv});
-    else if(caps.focusMode) await track.applyConstraints({focusMode:caps.focusMode.includes('continuous')?'continuous':caps.focusMode[0]});
   }catch(e){}
+}
+function qrSetupControls(){
+  const track=qrTrack();
+  const caps=(track&&track.getCapabilities&&track.getCapabilities())||{};
+  const zoomBox=$('#qrZoomBox'), zoom=$('#qrZoom'), torch=$('#qrTorch');
+  if(caps.zoom){
+    zoomBox.classList.remove('hidden');
+    const min=caps.zoom.min||1, max=caps.zoom.max||min, step=caps.zoom.step||0.1;
+    zoom.min=min; zoom.max=max; zoom.step=step;
+    const sets=(track.getSettings&&track.getSettings())||{};
+    zoom.value=sets.zoom||min;
+    zoom.oninput=async()=>{
+      try{ await track.applyConstraints({advanced:[{zoom:parseFloat(zoom.value)}]}); }catch(e){}
+    };
+  }else{ zoomBox.classList.add('hidden'); zoom.oninput=null; }
+  if(caps.torch){ torch.classList.remove('hidden'); }
+  else{ torch.classList.add('hidden'); qrTorchOn=false; }
+  const tiny=$('#qrTinyZoom');
+  if(tiny){ if(caps.zoom) tiny.classList.remove('hidden'); else tiny.classList.add('hidden'); }
+}
+
+async function qrToggleTorch(){
+  const track=qrTrack(); if(!track) return;
+  const caps=track.getCapabilities?track.getCapabilities():{};
+  if(!caps.torch) return;
+  qrTorchOn=!qrTorchOn;
+  try{ await track.applyConstraints({advanced:[{torch:qrTorchOn}]}); }catch(e){ qrTorchOn=false; }
+  $('#qrTorch').textContent=qrTorchOn?'Torch off':'Torch';
 }
 async function qrOpenCamera(){
   const tries=[
-    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},focusMode:{ideal:'continuous'}}},
-    {audio:false,video:{facingMode:'user',width:{ideal:1920},height:{ideal:1080},focusMode:{ideal:'continuous'}}},
-    {audio:false,video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}}},
+    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:3840,max:7680},height:{ideal:2160,max:4320},focusMode:{ideal:'continuous'}}},
+    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920,max:4096},height:{ideal:1080,max:2160},focusMode:{ideal:'continuous'}}},
+    {audio:false,video:{facingMode:{exact:'environment'},width:{ideal:1920},height:{ideal:1080}}},
+    {audio:false,video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}}},
+    {audio:false,video:{width:{ideal:1920},height:{ideal:1080}}},
     {audio:false,video:true}
   ];
   let last=null;
@@ -503,74 +1101,208 @@ async function qrOpenCamera(){
   }
   throw last||new Error('no camera');
 }
-async function qrTick(){
-  const v=$('#qrVideo'); if(!v||v.readyState<2) return;
+async function qrApplyMaxRes(){
+  const track=qrTrack(); if(!track||!track.getCapabilities) return;
+  const caps=track.getCapabilities();
+  if(!caps.width||!caps.height) return;
+  const w=Math.min(caps.width.max||3840, 4096);
+  const h=Math.min(caps.height.max||2160, 4096);
+  try{ await track.applyConstraints({width:{ideal:w}, height:{ideal:h}}); }catch(e){}
+}
+async function qrTinyZoom(){
+  const track=qrTrack(); if(!track||!track.getCapabilities) return;
+  const caps=track.getCapabilities();
+  if(!caps.zoom) return;
+  const min=caps.zoom.min||1, max=caps.zoom.max||min;
+  const z=Math.min(max, Math.max(min*2, min+(max-min)*0.45));
   try{
-    const text=await qrDetectBitmap(v);
-    if(text) await qrHandleText(text);
+    await track.applyConstraints({advanced:[{zoom:z}]});
+    const zoom=$('#qrZoom'); if(zoom) zoom.value=z;
   }catch(e){}
+}
+async function qrTick(){
+  const v=$('#qrVideo');
+  if(!v||qrPaused||v.readyState<2) return;
+  if(!qrOtpVisible()) return;
+  const w=v.videoWidth, h=v.videoHeight;
+  if(!w||!h) return;
+  if(qrBusy) return;
+  qrBusy=true;
+  const t0=performance.now();
+  try{
+    const hit=await qrDetectLive(v,w,h);
+    qrDrawOverlay(hit,w,h);
+    if(hit) qrAcceptHit(hit);
+  }catch(e){}
+  finally{
+    qrBusy=false;
+    const dt=performance.now()-t0;
+    if(dt>250) qrLastTs=(qrLastTs||0)+Math.min(600, dt-120);
+  }
+}
+function qrLoop(ts){
+  qrRaf=requestAnimationFrame(qrLoop);
+  if(qrPaused||qrBusy||!qrOtpVisible()) return;
+  const gap=qrZxMain?280:200;
+  if(!qrLastTs||ts-qrLastTs>=gap){ qrLastTs=ts; qrTick(); }
+}
+function qrSetStill(url){
+  const img=$('#qrStill');
+  if(!url){ img.classList.add('hidden'); img.removeAttribute('src'); return; }
+  img.src=url; img.classList.remove('hidden');
+  $('#qrWrap').classList.remove('hidden');
+}
+function qrCapEnable(on){
+  const b=$('#qrCapBtn'); if(b) b.disabled=!on;
+  const r=$('#qrRetakeBtn'); if(r) r.classList.toggle('hidden',!qrPaused);
 }
 async function qrStart(){
   qrStop();
   if(!window.isSecureContext){
     $('#httpsHint').classList.remove('hidden');
-    const host=location.hostname;
-    $('#omsg').textContent='HTTP blocks camera. Open https://'+host+' (accept cert), or upload QR screenshot.';
+    const host=location.host||location.hostname;
+    $('#omsg').textContent='Live camera is blocked on HTTP. Open https://'+host+' and accept the certificate, or use Take / upload photo.';
     return;
   }
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
     $('#httpsHint').classList.remove('hidden');
-    $('#omsg').textContent='Camera API missing in this context — use HTTPS or upload/paste';
+    $('#omsg').textContent='Camera API missing in this context — use HTTPS or Take / upload photo.';
     return;
   }
   try{
     await ensureJsQR();
     qrStream=await qrOpenCamera();
     const v=$('#qrVideo');
+    v.classList.remove('hidden');
     v.srcObject=qrStream;
     $('#qrWrap').classList.remove('hidden');
+    qrPaused=false; qrSetStill(null);
     await v.play();
+    await qrApplyMaxRes();
+    ensureZXing();
     await qrApplyFocus(null);
     v.onclick=(ev)=>qrApplyFocus(ev);
-    qrTimer=setInterval(qrTick, 280);
-    const caps=(qrStream.getVideoTracks()[0].getCapabilities&&qrStream.getVideoTracks()[0].getCapabilities())||{};
-    $('#omsg').textContent=caps.focusMode?'Autofocus on — point at QR (tap to refocus)':'Point camera at QR (tap preview if soft)';
-  }catch(e){ $('#omsg').textContent='Camera denied: '+e.message; }
+    qrSetupControls();
+    qrCapEnable(true);
+    qrLastTs=0;
+    if(!qrRaf) qrRaf=requestAnimationFrame(qrLoop);
+    const caps=(qrTrack()&&qrTrack().getCapabilities&&qrTrack().getCapabilities())||{};
+    const bits=[];
+    if(caps.focusMode) bits.push('autofocus');
+    if(caps.zoom) bits.push('zoom');
+    if(caps.torch) bits.push('torch');
+    $('#omsg').textContent=(bits.length?bits.join(', ')+' available — ':'')+'Hold tiny codes in the centre, or tap Capture.';
+    qrDrawOverlay(null,v.videoWidth,v.videoHeight);
+  }catch(e){ $('#omsg').textContent='Camera denied: '+(e&&e.message?e.message:e)+'. You can still use Take / upload photo.'; }
 }
 function qrStop(){
-  if(qrTimer){ clearInterval(qrTimer); qrTimer=null; }
+  if(qrRaf){ cancelAnimationFrame(qrRaf); qrRaf=0; }
+  qrBusy=false; qrPaused=false; qrLastTs=0;
+  if(qrTorchOn){ qrToggleTorch(); }
   if(qrStream){ qrStream.getTracks().forEach(t=>t.stop()); qrStream=null; }
-  const v=$('#qrVideo'); if(v){ v.srcObject=null; v.onclick=null; }
+  const v=$('#qrVideo'); if(v){ v.srcObject=null; v.onclick=null; v.classList.remove('hidden'); }
+  qrSetStill(null);
   const w=$('#qrWrap'); if(w) w.classList.add('hidden');
+  $('#qrZoomBox').classList.add('hidden');
+  $('#qrTorch').classList.add('hidden');
+  const tiny=$('#qrTinyZoom'); if(tiny) tiny.classList.add('hidden');
+  qrCapEnable(false);
+  const ov=$('#qrOverlay'); if(ov){ const c=ov.getContext('2d'); c&&c.clearRect(0,0,ov.width,ov.height); }
+}
+async function qrGrabStill(){
+  const track=qrTrack();
+  const v=$('#qrVideo');
+  if(track && 'ImageCapture' in window){
+    try{
+      const blob=await new ImageCapture(track).takePhoto();
+      if(blob) return {blob, bmp:await createImageBitmap(blob)};
+    }catch(e){}
+  }
+  if(!v||v.readyState<2) throw new Error('camera not ready');
+  const w=v.videoWidth, h=v.videoHeight;
+  const c=document.createElement('canvas');
+  c.width=w; c.height=h;
+  c.getContext('2d').drawImage(v,0,0,w,h);
+  const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',0.95));
+  const bmp=await createImageBitmap(c);
+  return {blob,bmp};
+}
+async function qrAnalyzeStill(bmp, previewUrl){
+  qrPaused=true;
+  if(previewUrl) qrSetStill(previewUrl);
+  $('#qrVideo').classList.add('hidden');
+  $('#qrRetakeBtn').classList.remove('hidden');
+  $('#qrCapBtn').disabled=true;
+  $('#omsg').textContent='Analyzing still photo…';
+  ensureZXing();
+  try{
+    const hit=await qrDetectHeavy(bmp);
+    if(hit&&hit.accounts){
+      qrQueue(hit.accounts);
+      qrDrawOverlay(null,bmp.width,bmp.height);
+    }else{
+      $('#omsg').textContent='No otpauth QR found — try a closer, sharper photo or Retake.';
+    }
+  }catch(e){ $('#omsg').textContent='Decode fail: '+(e&&e.message?e.message:e); }
+}
+async function qrCapture(){
+  if(!qrStream){ $('#omsg').textContent='Open the camera first, or use Take / upload photo.'; return; }
+  try{
+    const {blob,bmp}=await qrGrabStill();
+    const url=URL.createObjectURL(blob);
+    await qrAnalyzeStill(bmp,url);
+  }catch(e){ $('#omsg').textContent='Capture failed: '+(e&&e.message?e.message:e); qrPaused=false; qrCapEnable(true); }
+}
+async function qrRetake(){
+  qrPaused=false;
+  qrSetStill(null);
+  $('#qrVideo').classList.remove('hidden');
+  $('#qrRetakeBtn').classList.add('hidden');
+  if(qrStream){ $('#qrCapBtn').disabled=false; $('#omsg').textContent='Point the QR at the box, or tap Capture.'; }
+  else { $('#qrWrap').classList.add('hidden'); $('#omsg').textContent=''; }
 }
 async function qrFromFile(ev){
   const f=ev.target.files&&ev.target.files[0]; if(!f) return;
-  const bmp=await createImageBitmap(f);
   try{
-    const text=await qrDetectBitmap(bmp);
-    if(text) await qrHandleText(text);
-    else $('#omsg').textContent='No QR in image';
-  }catch(e){ $('#omsg').textContent='Decode fail: '+e.message; }
+    const bmp=await createImageBitmap(f);
+    const url=URL.createObjectURL(f);
+    await qrAnalyzeStill(bmp,url);
+  }catch(e){ $('#omsg').textContent='Decode fail: '+(e&&e.message?e.message:e); }
+  ev.target.value='';
 }
-function qrFromPaste(){
-  qrHandleText($('#qrPaste').value);
+function qrFromPaste(){ const v=($('#qrPaste').value||'').trim(); if(!v) return; qrAcceptHit({text:v, format:'Text'}); }
+async function qrAddOne(i){
+  const a=qrPending[i]; if(!a) return;
+  $('#omsg').textContent='Adding…';
+  try{
+    const j=await api('POST','/api/otp/add',{kind:a.kind,name:a.name,issuer:a.issuer||'',account:a.account||'',secret:a.secret,counter:a.counter||0,digits:6,period:30});
+    if(j&&j.ok){
+      qrPending.splice(i,1);
+      qrRenderResults();
+      $('#omsg').textContent='Added '+qrAccountLabel(a);
+      refresh();
+    }else $('#omsg').textContent='Add failed';
+  }catch(e){ $('#omsg').textContent='Add failed'; }
 }
 async function qrImportAll(){
   if(!qrPending.length) return;
   let ok=0, fail=0;
-  $('#omsg').textContent='Importing…';
-  for(const a of qrPending){
-    const j=await api('POST','/api/otp/add',{kind:a.kind,name:a.name,secret:a.secret,counter:a.counter||0});
-    if(j.ok) ok++; else fail++;
+  $('#omsg').textContent='Adding…';
+  const batch=qrPending.slice();
+  for(const a of batch){
+    try{
+      const j=await api('POST','/api/otp/add',{kind:a.kind,name:a.name,issuer:a.issuer||'',account:a.account||'',secret:a.secret,counter:a.counter||0,digits:6,period:30});
+      if(j&&j.ok) ok++; else fail++;
+    }catch(e){ fail++; }
   }
   qrPending=[]; qrSeen={};
-  $('#qrImportBtn').classList.add('hidden');
-  $('#qrPreview').textContent='';
-  $('#omsg').textContent='Imported '+ok+(fail?(' · failed '+fail):'');
-  qrStop(); refresh();
+  qrRenderResults();
+  $('#omsg').textContent='Added '+ok+(fail?(' · failed '+fail):'');
+  refresh();
 }
 if(!window.isSecureContext) $('#httpsHint').classList.remove('hidden');
-api('GET','/api/status').then(s=>{showApp();refresh()}).catch(()=>showLogin());
+document.addEventListener('visibilitychange',()=>{ if(document.hidden){ qrBusy=false; } });
+api('GET','/api/status').then(()=>{showApp();refresh()}).catch(()=>showLogin());
 </script>
 </body>
 </html>

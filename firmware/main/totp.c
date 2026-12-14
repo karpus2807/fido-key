@@ -9,18 +9,186 @@
 #include "ds3231.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/md.h"
 #include "nvs.h"
 
 static const char *TAG = "totp";
 static const char *NVS_NS = "totp";
-static const char *NVS_KEY = "acc25"; /* 25 slots; migrates from acc2 (8) */
+static const char *NVS_KEY = "acc30"; /* 30 slots; migrates acc25 then acc2 */
+static const char *NVS_LBL = "lbl30"; /* issuer/account sidecar; not part of acc30 */
+static const char *NVS_KEY_PREV = "acc25";
+#define TOTP_PREV_MAX 25
 static const char *NVS_KEY_LEGACY = "acc2";
 #define TOTP_LEGACY_MAX 8
 
 static totp_account_t s_acc[TOTP_MAX_ACCOUNTS];
+static totp_label_t s_lbl[TOTP_MAX_ACCOUNTS];
 static bool s_ready;
 static bool s_time_set;
+static uint32_t s_lbl_rev;
+static bool s_lbl_loaded;
+static size_t s_lbl_nvs_size;
+static esp_err_t s_lbl_nvs_err = ESP_ERR_NOT_FOUND;
+static bool s_acc_migrated;
+
+/* OTP slots are touched by the FIDO loop, the UART link, web admin and the lab
+ * console tasks. One recursive mutex serialises every public store function. */
+static SemaphoreHandle_t s_store_mu;
+static portMUX_TYPE s_store_mu_init = portMUX_INITIALIZER_UNLOCKED;
+static void store_lock(void) {
+    if (!s_store_mu) {
+        SemaphoreHandle_t fresh = xSemaphoreCreateRecursiveMutex();
+        portENTER_CRITICAL(&s_store_mu_init);
+        if (!s_store_mu) { s_store_mu = fresh; fresh = NULL; }
+        portEXIT_CRITICAL(&s_store_mu_init);
+        if (fresh) vSemaphoreDelete(fresh);
+    }
+    if (s_store_mu) xSemaphoreTakeRecursive(s_store_mu, portMAX_DELAY);
+}
+static void store_unlock(void) {
+    if (s_store_mu) xSemaphoreGiveRecursive(s_store_mu);
+}
+static bool totp_store_get_label_locked(int idx, totp_label_t *out);
+
+bool totp_store_quiesce(uint32_t ms) {
+    if (!s_store_mu) store_lock(), store_unlock(); /* lazy-create */
+    return s_store_mu && xSemaphoreTakeRecursive(s_store_mu, pdMS_TO_TICKS(ms)) == pdTRUE;
+}
+
+uint32_t totp_store_label_rev(void) { store_lock(); uint32_t r = s_lbl_rev; store_unlock(); return r; }
+
+static char fl_ch(const char *s, size_t n, int last) {
+    if (!s || n == 0) return '-';
+    return s[last ? (n - 1) : 0];
+}
+
+void totp_store_log_labels(void) {
+    store_lock();
+    int used = 0, with_iss = 0, with_acc = 0, long_lbl = 0, short_only = 0;
+    ESP_LOGI(TAG,
+             "lbl sizeof acc=%u acc30=%u lbl=%u lbl30=%u nvs_lbl=%u err=%s loaded=%d migrated=%d",
+             (unsigned)sizeof(totp_account_t), (unsigned)sizeof(s_acc),
+             (unsigned)sizeof(totp_label_t), (unsigned)sizeof(s_lbl),
+             (unsigned)s_lbl_nvs_size, esp_err_to_name(s_lbl_nvs_err),
+             (int)s_lbl_loaded, (int)s_acc_migrated);
+    for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) {
+        if (!s_acc[i].used) continue;
+        used++;
+        const size_t nl = strnlen(s_acc[i].name, TOTP_NAME_LEN);
+        const size_t il = strnlen(s_lbl[i].issuer, TOTP_ISSUER_LEN);
+        const size_t al = strnlen(s_lbl[i].account, TOTP_ACCOUNT_LEN);
+        if (il) with_iss++;
+        if (al) with_acc++;
+        if (il > 15 || al > 15) long_lbl++;
+        if (!il && al <= 15) short_only++;
+        ESP_LOGI(TAG, "lbl i=%d name=%u %c..%c iss=%u %c..%c acc=%u %c..%c",
+                 i,
+                 (unsigned)nl, fl_ch(s_acc[i].name, nl, 0), fl_ch(s_acc[i].name, nl, 1),
+                 (unsigned)il, fl_ch(s_lbl[i].issuer, il, 0), fl_ch(s_lbl[i].issuer, il, 1),
+                 (unsigned)al, fl_ch(s_lbl[i].account, al, 0), fl_ch(s_lbl[i].account, al, 1));
+    }
+    ESP_LOGI(TAG, "lbl summary used=%d issuer=%d account=%d long=%d short_only=%d",
+             used, with_iss, with_acc, long_lbl, short_only);
+    store_unlock();
+}
+
+static void bump_label_rev(void) { s_lbl_rev++; }
+static esp_err_t save_all(void);
+
+static void copy_z(char *dst, size_t dst_len, const char *src) {
+    if (!dst || dst_len == 0) return;
+    memset(dst, 0, dst_len);
+    if (src && src[0]) strncpy(dst, src, dst_len - 1);
+}
+
+static void fill_short_name(char *dst, const char *issuer, const char *account, const char *fallback) {
+    memset(dst, 0, TOTP_NAME_LEN);
+    const char *src = (account && account[0]) ? account
+                     : (issuer && issuer[0]) ? issuer
+                     : (fallback && fallback[0]) ? fallback : "Account";
+    strncpy(dst, src, TOTP_NAME_LEN - 1);
+}
+
+static void default_label(totp_label_t *l) {
+    memset(l, 0, sizeof(*l));
+    l->digits = TOTP_DIGITS;
+    l->algo = 0;
+    l->period = TOTP_PERIOD_SEC;
+}
+
+void totp_format_heading(const totp_account_t *acc, const totp_label_t *lbl,
+                         char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = 0;
+    const char *issuer = (lbl && lbl->issuer[0]) ? lbl->issuer : "";
+    const char *account = (lbl && lbl->account[0]) ? lbl->account : "";
+    const char *name = (acc && acc->name[0]) ? acc->name : "";
+    if (issuer[0] && account[0])
+        snprintf(out, out_len, "%s · %s", issuer, account);
+    else if (issuer[0])
+        snprintf(out, out_len, "%s", issuer);
+    else if (account[0])
+        snprintf(out, out_len, "%s", account);
+    else if (name[0])
+        snprintf(out, out_len, "%s", name);
+}
+
+bool totp_store_get_label(int idx, totp_label_t *out) {
+    store_lock();
+    bool r = totp_store_get_label_locked(idx, out);
+    store_unlock();
+    return r;
+}
+static bool totp_store_get_label_locked(int idx, totp_label_t *out) {
+    if (!out || idx < 0 || idx >= TOTP_MAX_ACCOUNTS || !s_acc[idx].used) return false;
+    *out = s_lbl[idx];
+    if (!out->digits) out->digits = TOTP_DIGITS;
+    if (!out->period) out->period = TOTP_PERIOD_SEC;
+    if (!out->issuer[0] && !out->account[0] && s_acc[idx].name[0])
+        copy_z(out->account, sizeof(out->account), s_acc[idx].name);
+    return true;
+}
+
+esp_err_t totp_store_set_label(int idx, const char *issuer, const char *account)
+{
+    store_lock();
+    if (!s_ready || idx < 0 || idx >= TOTP_MAX_ACCOUNTS || !s_acc[idx].used) {
+        store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    if ((!issuer || !issuer[0]) && (!account || !account[0])) {
+        store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
+    totp_label_t old_lbl = s_lbl[idx];
+    totp_account_t old_acc = s_acc[idx];
+
+    if (!s_lbl[idx].digits) s_lbl[idx].digits = TOTP_DIGITS;
+    if (!s_lbl[idx].period && s_acc[idx].kind != OTP_KIND_HOTP)
+        s_lbl[idx].period = TOTP_PERIOD_SEC;
+    memset(s_lbl[idx].issuer, 0, sizeof(s_lbl[idx].issuer));
+    memset(s_lbl[idx].account, 0, sizeof(s_lbl[idx].account));
+    copy_z(s_lbl[idx].issuer, sizeof(s_lbl[idx].issuer), issuer);
+    copy_z(s_lbl[idx].account, sizeof(s_lbl[idx].account), account);
+    fill_short_name(s_acc[idx].name, s_lbl[idx].issuer, s_lbl[idx].account,
+                    s_acc[idx].name);
+    esp_err_t err = save_all();
+    if (err != ESP_OK) {
+        s_lbl[idx] = old_lbl;
+        s_acc[idx] = old_acc;
+    }
+    if (err == ESP_OK) {
+        bump_label_rev();
+        ESP_LOGI(TAG, "label set i=%d iss=%u acc=%u", idx,
+                 (unsigned)strnlen(s_lbl[idx].issuer, TOTP_ISSUER_LEN),
+                 (unsigned)strnlen(s_lbl[idx].account, TOTP_ACCOUNT_LEN));
+    }
+    store_unlock();
+    return err;
+}
 
 static int b32_val(char c) {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -71,9 +239,19 @@ static uint32_t hotp_raw(const uint8_t *key, size_t key_len, uint64_t counter) {
 static esp_err_t save_all(void) {
     nvs_handle_t h;
     esp_err_t e = nvs_open(NVS_NS, NVS_READWRITE, &h);
-    if (e != ESP_OK) return e;
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "nvs open for save failed %s", esp_err_to_name(e));
+        return e;
+    }
     e = nvs_set_blob(h, NVS_KEY, s_acc, sizeof(s_acc));
+    if (e != ESP_OK) ESP_LOGE(TAG, "acc30 write failed %s", esp_err_to_name(e));
+    if (e == ESP_OK) {
+        e = nvs_set_blob(h, NVS_LBL, s_lbl, sizeof(s_lbl));
+        if (e != ESP_OK) ESP_LOGE(TAG, "lbl30 write failed %s size=%u",
+                                 esp_err_to_name(e), (unsigned)sizeof(s_lbl));
+    }
     if (e == ESP_OK) e = nvs_commit(h);
+    if (e != ESP_OK) ESP_LOGE(TAG, "otp store save failed %s", esp_err_to_name(e));
     nvs_close(h);
     return e;
 }
@@ -82,30 +260,68 @@ static void normalize_acc(void) {
     for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) {
         if (!s_acc[i].used) continue;
         if (s_acc[i].kind != OTP_KIND_HOTP) s_acc[i].kind = OTP_KIND_TOTP;
+        /* A corrupt blob could carry an out-of-range length: drop the slot. */
+        if (s_acc[i].secret_len == 0 || s_acc[i].secret_len > TOTP_SECRET_MAX) {
+            mbedtls_platform_zeroize(&s_acc[i], sizeof(s_acc[i]));
+            s_acc[i].used = false;
+        }
     }
 }
 
 static void load_all(void) {
     memset(s_acc, 0, sizeof(s_acc));
+    memset(s_lbl, 0, sizeof(s_lbl));
+    s_lbl_loaded = false;
+    s_lbl_nvs_size = 0;
+    s_lbl_nvs_err = ESP_ERR_NOT_FOUND;
+    s_acc_migrated = false;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
 
     size_t sz = sizeof(s_acc);
-    if (nvs_get_blob(h, NVS_KEY, s_acc, &sz) == ESP_OK) {
+    bool got_acc = (nvs_get_blob(h, NVS_KEY, s_acc, &sz) == ESP_OK);
+
+    s_lbl_nvs_size = 0;
+    s_lbl_nvs_err = nvs_get_blob(h, NVS_LBL, NULL, &s_lbl_nvs_size);
+    if (s_lbl_nvs_err == ESP_OK || s_lbl_nvs_err == ESP_ERR_NVS_INVALID_LENGTH) {
+        sz = sizeof(s_lbl);
+        s_lbl_nvs_err = nvs_get_blob(h, NVS_LBL, s_lbl, &sz);
+        s_lbl_loaded = (s_lbl_nvs_err == ESP_OK);
+        if (s_lbl_loaded) s_lbl_nvs_size = sz;
+        if (s_lbl_loaded && sz != sizeof(s_lbl))
+            ESP_LOGW(TAG, "lbl30 blob %u bytes, struct %u",
+                     (unsigned)sz, (unsigned)sizeof(s_lbl));
+    }
+    if (!s_lbl_loaded)
+        memset(s_lbl, 0, sizeof(s_lbl));
+
+    if (got_acc) {
         nvs_close(h);
         normalize_acc();
         return;
     }
 
-    /* Migrate legacy 8-slot blob */
-    totp_account_t legacy[TOTP_LEGACY_MAX];
-    memset(legacy, 0, sizeof(legacy));
-    sz = sizeof(legacy);
-    if (nvs_get_blob(h, NVS_KEY_LEGACY, legacy, &sz) == ESP_OK) {
+    /* Migrate previous 25-slot blob, then the original 8-slot blob. */
+    totp_account_t prev[TOTP_PREV_MAX];
+    memset(prev, 0, sizeof(prev));
+    sz = sizeof(prev);
+    if (nvs_get_blob(h, NVS_KEY_PREV, prev, &sz) == ESP_OK) {
         size_t n = sz / sizeof(totp_account_t);
-        if (n > TOTP_LEGACY_MAX) n = TOTP_LEGACY_MAX;
-        for (size_t i = 0; i < n; i++) s_acc[i] = legacy[i];
-        ESP_LOGI(TAG, "migrated %u OTP accounts to %d-slot store", (unsigned)n, TOTP_MAX_ACCOUNTS);
+        if (n > TOTP_PREV_MAX) n = TOTP_PREV_MAX;
+        for (size_t i = 0; i < n; i++) s_acc[i] = prev[i];
+        ESP_LOGI(TAG, "migrated %u OTP accounts from 25-slot store", (unsigned)n);
+        s_acc_migrated = true;
+    } else {
+        totp_account_t legacy[TOTP_LEGACY_MAX];
+        memset(legacy, 0, sizeof(legacy));
+        sz = sizeof(legacy);
+        if (nvs_get_blob(h, NVS_KEY_LEGACY, legacy, &sz) == ESP_OK) {
+            size_t n = sz / sizeof(totp_account_t);
+            if (n > TOTP_LEGACY_MAX) n = TOTP_LEGACY_MAX;
+            for (size_t i = 0; i < n; i++) s_acc[i] = legacy[i];
+            ESP_LOGI(TAG, "migrated %u OTP accounts from 8-slot store", (unsigned)n);
+            s_acc_migrated = true;
+        }
     }
     nvs_close(h);
     normalize_acc();
@@ -119,67 +335,159 @@ static int find_free_slot(void) {
 }
 
 static esp_err_t add_common(otp_kind_t kind, const char *name, const char *base32_secret,
-                            uint64_t start_counter) {
-    if (!s_ready || !name || !base32_secret || !name[0] || !base32_secret[0])
+                            const char *issuer, const char *account,
+                            uint8_t digits, uint16_t period, uint64_t start_counter) {
+    store_lock();
+    if (!s_ready || !base32_secret || !base32_secret[0]) {
+        store_unlock();
         return ESP_ERR_INVALID_ARG;
+    }
+    if ((!name || !name[0]) && (!account || !account[0]) && (!issuer || !issuer[0])) {
+        store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
     int slot = find_free_slot();
-    if (slot < 0) return ESP_ERR_NO_MEM;
+    if (slot < 0) {
+        store_unlock();
+        return ESP_ERR_NO_MEM;
+    }
 
     uint8_t sec[TOTP_SECRET_MAX];
     int slen = base32_decode(base32_secret, sec, sizeof(sec));
-    if (slen < 10) return ESP_ERR_INVALID_ARG;
+    if (slen < 10) {
+        mbedtls_platform_zeroize(sec, sizeof(sec));
+        store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (digits && digits != TOTP_DIGITS) {
+        mbedtls_platform_zeroize(sec, sizeof(sec));
+        store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (kind == OTP_KIND_TOTP && period && period != TOTP_PERIOD_SEC) {
+        mbedtls_platform_zeroize(sec, sizeof(sec));
+        store_unlock();
+        return ESP_ERR_INVALID_ARG;
+    }
 
     memset(&s_acc[slot], 0, sizeof(s_acc[slot]));
-    strncpy(s_acc[slot].name, name, TOTP_NAME_LEN - 1);
+    default_label(&s_lbl[slot]);
+    copy_z(s_lbl[slot].issuer, sizeof(s_lbl[slot].issuer), issuer);
+    copy_z(s_lbl[slot].account, sizeof(s_lbl[slot].account), account);
+    if (!s_lbl[slot].account[0] && name && name[0])
+        copy_z(s_lbl[slot].account, sizeof(s_lbl[slot].account), name);
+    s_lbl[slot].digits = TOTP_DIGITS;
+    s_lbl[slot].period = (kind == OTP_KIND_HOTP) ? 0 : TOTP_PERIOD_SEC;
+    fill_short_name(s_acc[slot].name, s_lbl[slot].issuer, s_lbl[slot].account, name);
     memcpy(s_acc[slot].secret, sec, (size_t)slen);
+    mbedtls_platform_zeroize(sec, sizeof(sec));
     s_acc[slot].secret_len = (uint8_t)slen;
     s_acc[slot].kind = (uint8_t)kind;
     s_acc[slot].counter = start_counter;
     s_acc[slot].used = true;
-    return save_all();
+    esp_err_t err = save_all();
+    if (err == ESP_OK) bump_label_rev();
+    else {
+        /* Keep RAM and NVS consistent. */
+        memset(&s_acc[slot], 0, sizeof(s_acc[slot]));
+        memset(&s_lbl[slot], 0, sizeof(s_lbl[slot]));
+    }
+    mbedtls_platform_zeroize(sec, sizeof(sec));
+    store_unlock();
+    return err;
 }
 
 esp_err_t totp_store_init(void) {
+    store_lock();
     load_all();
     s_ready = true;
     time_t now = time(NULL);
     s_time_set = (now > 1700000000);
-    /* Persist under new key so next boot does not re-migrate */
-    if (totp_store_count() > 0) (void)save_all();
-    ESP_LOGI(TAG, "OTP store ready, max=%d used=%d time_set=%d",
-             TOTP_MAX_ACCOUNTS, totp_store_count(), (int)s_time_set);
+    /* Only rewrite NVS after a slot-count migration. A failed lbl30 read
+     * must not be followed by save_all() of empty labels. */
+    if (s_acc_migrated) {
+        esp_err_t e = save_all();
+        ESP_LOGI(TAG, "migration persist %s", esp_err_to_name(e));
+    }
+    totp_store_log_labels();
+    ESP_LOGI(TAG, "OTP store ready, max=%d used=%d time_set=%d lbl_loaded=%d",
+             TOTP_MAX_ACCOUNTS, totp_store_count(), (int)s_time_set,
+             (int)s_lbl_loaded);
+    store_unlock();
     return ESP_OK;
 }
 
 int totp_store_count(void) {
+    store_lock();
     int n = 0;
     for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) if (s_acc[i].used) n++;
+    store_unlock();
     return n;
 }
 
 bool totp_store_get(int idx, totp_account_t *out) {
-    if (!out || idx < 0 || idx >= TOTP_MAX_ACCOUNTS || !s_acc[idx].used) return false;
-    *out = s_acc[idx];
-    return true;
+    store_lock();
+    bool ok = out && idx >= 0 && idx < TOTP_MAX_ACCOUNTS && s_acc[idx].used;
+    if (ok) *out = s_acc[idx];
+    store_unlock();
+    return ok;
 }
 
 esp_err_t totp_store_add(const char *name, const char *base32_secret) {
-    return add_common(OTP_KIND_TOTP, name, base32_secret, 0);
+    return add_common(OTP_KIND_TOTP, name, base32_secret, NULL, NULL, TOTP_DIGITS, TOTP_PERIOD_SEC, 0);
 }
 
 esp_err_t hotp_store_add(const char *name, const char *base32_secret, uint64_t start_counter) {
-    return add_common(OTP_KIND_HOTP, name, base32_secret, start_counter);
+    return add_common(OTP_KIND_HOTP, name, base32_secret, NULL, NULL, TOTP_DIGITS, 0, start_counter);
+}
+
+esp_err_t totp_store_add_ex(const char *name, const char *base32_secret,
+                            const char *issuer, const char *account,
+                            otp_kind_t kind, uint8_t digits, uint16_t period,
+                            uint64_t start_counter) {
+    return add_common(kind, name, base32_secret, issuer, account, digits, period, start_counter);
 }
 
 esp_err_t totp_store_del(int idx) {
-    if (idx < 0 || idx >= TOTP_MAX_ACCOUNTS || !s_acc[idx].used) return ESP_ERR_NOT_FOUND;
+    store_lock();
+    if (idx < 0 || idx >= TOTP_MAX_ACCOUNTS || !s_acc[idx].used) {
+        store_unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    totp_account_t old_acc = s_acc[idx];
+    totp_label_t old_lbl = s_lbl[idx];
     memset(&s_acc[idx], 0, sizeof(s_acc[idx]));
-    return save_all();
+    memset(&s_lbl[idx], 0, sizeof(s_lbl[idx]));
+    esp_err_t err = save_all();
+    if (err == ESP_OK) bump_label_rev();
+    else {
+        s_acc[idx] = old_acc;
+        s_lbl[idx] = old_lbl;
+    }
+    mbedtls_platform_zeroize(&old_acc, sizeof(old_acc));
+    store_unlock();
+    return err;
 }
 
 esp_err_t totp_store_clear(void) {
+    store_lock();
+    static totp_account_t old_acc[TOTP_MAX_ACCOUNTS];
+    static totp_label_t old_lbl[TOTP_MAX_ACCOUNTS];
+    memcpy(old_acc, s_acc, sizeof(s_acc));
+    memcpy(old_lbl, s_lbl, sizeof(s_lbl));
     memset(s_acc, 0, sizeof(s_acc));
-    return save_all();
+    memset(s_lbl, 0, sizeof(s_lbl));
+    esp_err_t err = save_all();
+    if (err == ESP_OK) bump_label_rev();
+    else {
+        memcpy(s_acc, old_acc, sizeof(s_acc));
+        memcpy(s_lbl, old_lbl, sizeof(s_lbl));
+    }
+    mbedtls_platform_zeroize(old_acc, sizeof(old_acc));
+    mbedtls_platform_zeroize(old_lbl, sizeof(old_lbl));
+    store_unlock();
+    return err;
 }
 
 int totp_code_now(const totp_account_t *acc, int64_t unix_sec) {
@@ -196,11 +504,16 @@ int hotp_code(const totp_account_t *acc) {
 }
 
 int hotp_advance(int idx) {
-    if (idx < 0 || idx >= TOTP_MAX_ACCOUNTS || !s_acc[idx].used) return -1;
-    if (s_acc[idx].kind != OTP_KIND_HOTP) return -1;
-    s_acc[idx].counter++;
-    if (save_all() != ESP_OK) return -1;
-    return (int)hotp_raw(s_acc[idx].secret, s_acc[idx].secret_len, s_acc[idx].counter);
+    store_lock();
+    int r = -1;
+    if (idx >= 0 && idx < TOTP_MAX_ACCOUNTS && s_acc[idx].used &&
+        s_acc[idx].kind == OTP_KIND_HOTP) {
+        s_acc[idx].counter++;
+        if (save_all() != ESP_OK) s_acc[idx].counter--;
+        else r = (int)hotp_raw(s_acc[idx].secret, s_acc[idx].secret_len, s_acc[idx].counter);
+    }
+    store_unlock();
+    return r;
 }
 
 int totp_seconds_left(int64_t unix_sec) {

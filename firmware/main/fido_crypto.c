@@ -4,6 +4,9 @@
 #include <limits.h>
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_random.h"
 #ifndef MBEDTLS_ALLOW_PRIVATE_ACCESS
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
@@ -30,6 +33,34 @@ typedef struct {
 } wrapped_root_t;
 static uint8_t root[32];
 static bool unlocked=false, configured=false;
+
+/* Serialises access to the root/unlock/PIN state between the FIDO task and the
+ * httpd (web admin) task. Recursive so nested calls from the same task are fine. */
+static SemaphoreHandle_t s_state_mu;
+static portMUX_TYPE s_state_mu_init = portMUX_INITIALIZER_UNLOCKED;
+void fc_state_lock(void) {
+    if (!s_state_mu) {
+        SemaphoreHandle_t fresh = xSemaphoreCreateRecursiveMutex();
+        portENTER_CRITICAL(&s_state_mu_init);
+        if (!s_state_mu) { s_state_mu = fresh; fresh = NULL; }
+        portEXIT_CRITICAL(&s_state_mu_init);
+        if (fresh) vSemaphoreDelete(fresh);
+    }
+    if (s_state_mu) xSemaphoreTakeRecursive(s_state_mu, portMAX_DELAY);
+}
+void fc_state_unlock(void) {
+    if (s_state_mu) xSemaphoreGiveRecursive(s_state_mu);
+}
+bool fc_state_lock_timeout(uint32_t ms) {
+    if (!s_state_mu) {
+        SemaphoreHandle_t fresh = xSemaphoreCreateRecursiveMutex();
+        portENTER_CRITICAL(&s_state_mu_init);
+        if (!s_state_mu) { s_state_mu = fresh; fresh = NULL; }
+        portEXIT_CRITICAL(&s_state_mu_init);
+        if (fresh) vSemaphoreDelete(fresh);
+    }
+    return s_state_mu && xSemaphoreTakeRecursive(s_state_mu, pdMS_TO_TICKS(ms)) == pdTRUE;
+}
 void fc_random(uint8_t *data,size_t n){esp_fill_random(data,n);}
 static bool hmac(const uint8_t *data,size_t len,uint8_t output[32]){
     const mbedtls_md_info_t *md=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
@@ -39,7 +70,64 @@ bool fc_sha256(const uint8_t *data,size_t n,uint8_t out[32]){
     const mbedtls_md_info_t *md=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     return md && mbedtls_md(md,data,n,out)==0;
 }
+static fc_progress_cb_t s_progress_cb;
+static void *s_progress_ctx;
+static TaskHandle_t s_progress_task;
+void fc_set_progress_cb(fc_progress_cb_t cb, void *ctx) {
+    s_progress_task = cb ? xTaskGetCurrentTaskHandle() : NULL;
+    s_progress_ctx = ctx;
+    s_progress_cb = cb;
+}
+/* PBKDF2-HMAC-SHA256 for exactly one 32-byte block, with a progress hook every
+ * 1024 iterations. Same algorithm as mbedtls_pkcs5_pbkdf2_hmac_ext (RFC 8018). */
+static bool pbkdf2_one_block(const uint8_t *pw, size_t pw_len, const uint8_t *salt, size_t salt_len,
+                             unsigned iterations, uint8_t key[32], fc_progress_cb_t cb, void *cb_ctx) {
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (!md || iterations == 0) return false;
+    static const uint8_t ctr[4] = {0, 0, 0, 1};
+    uint8_t u[32], t[32];
+    mbedtls_md_context_t c;
+    mbedtls_md_init(&c);
+    bool ok = mbedtls_md_setup(&c, md, 1) == 0 &&
+              mbedtls_md_hmac_starts(&c, pw, pw_len) == 0 &&
+              mbedtls_md_hmac_update(&c, salt, salt_len) == 0 &&
+              mbedtls_md_hmac_update(&c, ctr, sizeof(ctr)) == 0 &&
+              mbedtls_md_hmac_finish(&c, u) == 0;
+    if (ok) memcpy(t, u, sizeof(t));
+    for (unsigned i = 1; ok && i < iterations; i++) {
+        ok = mbedtls_md_hmac_reset(&c) == 0 &&
+             mbedtls_md_hmac_update(&c, u, sizeof(u)) == 0 &&
+             mbedtls_md_hmac_finish(&c, u) == 0;
+        for (size_t j = 0; ok && j < sizeof(t); j++) t[j] ^= u[j];
+        if (cb && (i & 1023u) == 0) cb(cb_ctx);
+    }
+    if (ok) memcpy(key, t, 32);
+    mbedtls_md_free(&c);
+    mbedtls_platform_zeroize(u, sizeof(u));
+    mbedtls_platform_zeroize(t, sizeof(t));
+    return ok;
+}
 static bool make_aes_key(const uint8_t pin_hash[16], const uint8_t salt[16], uint8_t key[32]) {
+    fc_progress_cb_t cb = s_progress_cb;
+    void *cb_ctx = s_progress_ctx;
+    if (cb && s_progress_task != xTaskGetCurrentTaskHandle()) cb = NULL;
+    if (cb) {
+        /* One-time self-check: the chunked loop must match mbedTLS bit for bit,
+         * otherwise fall back (a wrong key would look like a wrong PIN). */
+        static int8_t s_chunked_ok; /* 0 unknown, 1 ok, -1 mismatch */
+        if (s_chunked_ok == 0) {
+            static const uint8_t tp[16] = "fidokey-selftst";
+            static const uint8_t ts[16] = "pbkdf2-chunk-ok";
+            uint8_t a[32] = {0}, b[32] = {0};
+            bool ra = mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256, tp, 16, ts, 16, 2050, 32, a) == 0;
+            bool rb = pbkdf2_one_block(tp, 16, ts, 16, 2050, b, NULL, NULL);
+            s_chunked_ok = (ra && rb && memcmp(a, b, 32) == 0) ? 1 : -1;
+            mbedtls_platform_zeroize(a, sizeof(a));
+            mbedtls_platform_zeroize(b, sizeof(b));
+        }
+        if (s_chunked_ok > 0)
+            return pbkdf2_one_block(pin_hash, 16, salt, 16, ROOT_WRAP_ITERATIONS, key, cb, cb_ctx);
+    }
     return mbedtls_pkcs5_pbkdf2_hmac_ext(
         MBEDTLS_MD_SHA256, pin_hash, 16, salt, 16,
         ROOT_WRAP_ITERATIONS, 32, key) == 0;
@@ -143,6 +231,14 @@ bool fc_unlock_hash(const uint8_t pin_hash[16]) {
     if(ok){memcpy(root,recovered,sizeof(root));unlocked=true;}
     mbedtls_platform_zeroize(&rec,sizeof(rec));
     mbedtls_platform_zeroize(recovered,sizeof(recovered));
+    return ok;
+}
+bool fc_check_hash(const uint8_t pin_hash[16]) {
+    if(!configured)return false;
+    wrapped_root_t rec={0};uint8_t tmp[32]={0};
+    bool ok=load_record(&rec) && unwrap_root(pin_hash,&rec,tmp);
+    mbedtls_platform_zeroize(&rec,sizeof(rec));
+    mbedtls_platform_zeroize(tmp,sizeof(tmp));
     return ok;
 }
 bool fc_change_passphrase_hash(const uint8_t old_hash[16],const uint8_t new_hash[16]) {

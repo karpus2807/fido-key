@@ -22,4 +22,4 @@ echo
 echo "Done. Activate with:"
 echo "  source $IDF_PATH/export.sh"
 echo "or:"
-echo "  source /home/hp/Downloads/fidokey/scripts/env-idf.sh"
+echo "  source /home/hp/home/projects/fidokey/scripts/env-idf.sh"

@@ -5,15 +5,19 @@
 
 #include "driver/i2c_master.h"
 #include "esp_log.h"
-#include "ssd1306.h"
+#include "esp_timer.h"
+#include "i2c_bus.h"
 #include "totp.h"
 
 static const char *TAG = "ds3231";
-#define DS3231_ADDR 0x68
-#define REG_SEC     0x00
-#define REG_CTRL    0x0E
-#define REG_STAT    0x0F
+#define DS3231_ADDR     0x68
+#define DS3231_SDA_GPIO I2C0_SDA_GPIO
+#define DS3231_SCL_GPIO I2C0_SCL_GPIO
+#define REG_SEC         0x00
+#define REG_CTRL        0x0E
+#define REG_STAT        0x0F
 
+static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
 static bool s_ok;
 
@@ -21,11 +25,17 @@ static uint8_t bcd2bin(uint8_t v) { return (uint8_t)((v >> 4) * 10 + (v & 0x0F))
 static uint8_t bin2bcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
 
 static esp_err_t rd(uint8_t reg, uint8_t *buf, size_t n) {
-    return i2c_master_transmit_receive(s_dev, &reg, 1, buf, n, 80);
+    if (!i2c_bus_lock(s_bus, 300)) return ESP_ERR_TIMEOUT;
+    esp_err_t e = i2c_master_transmit_receive(s_dev, &reg, 1, buf, n, 150);
+    i2c_bus_unlock(s_bus);
+    return e;
 }
 
 static esp_err_t wr(const uint8_t *buf, size_t n) {
-    return i2c_master_transmit(s_dev, buf, n, 80);
+    if (!i2c_bus_lock(s_bus, 300)) return ESP_ERR_TIMEOUT;
+    esp_err_t e = i2c_master_transmit(s_dev, buf, n, 150);
+    i2c_bus_unlock(s_bus);
+    return e;
 }
 
 /* Portable UTC tm → unix (avoids TZ races with IST display). */
@@ -54,16 +64,24 @@ static void unix_to_tm_utc(time_t t, struct tm *out) {
 
 esp_err_t ds3231_init(void) {
     s_ok = false;
-    s_dev = NULL;
-
-    i2c_master_bus_handle_t bus = ssd1306_bus();
-    if (!bus) {
-        ESP_LOGW(TAG, "no I2C bus (OLED down) — RTC skipped");
-        return ESP_ERR_INVALID_STATE;
+    if (s_dev) {
+        (void)i2c_master_bus_rm_device(s_dev);
+        s_dev = NULL;
     }
 
-    if (i2c_master_probe(bus, DS3231_ADDR, 80) != ESP_OK) {
-        ESP_LOGW(TAG, "not found at 0x%02x", DS3231_ADDR);
+    if (!s_bus) {
+        /* I2C0 is shared (ATECC608B on 0x60), created once in i2c_bus.c. */
+        s_bus = i2c_bus0_get();
+        if (!s_bus) {
+            ESP_LOGW(TAG, "I2C bus SDA%d/SCL%d failed — RTC skipped",
+                     DS3231_SDA_GPIO, DS3231_SCL_GPIO);
+            return ESP_FAIL;
+        }
+    }
+
+    if (i2c_bus_probe(s_bus, DS3231_ADDR) != ESP_OK) {
+        ESP_LOGW(TAG, "not found at 0x%02x — RTC skipped until the module is fitted",
+                 DS3231_ADDR);
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -72,7 +90,8 @@ esp_err_t ds3231_init(void) {
         .device_address = DS3231_ADDR,
         .scl_speed_hz = 100000,
     };
-    if (i2c_master_bus_add_device(bus, &dev, &s_dev) != ESP_OK) {
+    if (i2c_master_bus_add_device(s_bus, &dev, &s_dev) != ESP_OK) {
+        ESP_LOGW(TAG, "failed to add DS3231 on the I2C bus");
         return ESP_FAIL;
     }
 
@@ -89,9 +108,17 @@ bool ds3231_ready(void) { return s_ok; }
 
 bool ds3231_osf_set(void) {
     if (!s_ok) return true; /* treat missing as lost */
+    /* Status JSON is built often: cache the OSF bit for 5 s to keep I2C out of
+     * the hot status path. */
+    static int64_t cached_us = -1;
+    static bool cached_osf = true;
+    int64_t now = esp_timer_get_time();
+    if (cached_us >= 0 && now - cached_us < 5000000LL) return cached_osf;
     uint8_t st = 0;
     if (rd(REG_STAT, &st, 1) != ESP_OK) return true;
-    return (st & 0x80) != 0;
+    cached_osf = (st & 0x80) != 0;
+    cached_us = now;
+    return cached_osf;
 }
 
 const char *ds3231_cell_status(void) {
@@ -108,6 +135,17 @@ esp_err_t ds3231_get_unix(int64_t *unix_sec) {
     if (ds3231_osf_set()) {
         ESP_LOGW(TAG, "OSF set — time unreliable until SNTP/manual set (fit coin cell)");
         return ESP_ERR_INVALID_STATE;
+    }
+
+    /* Reject invalid BCD digits (e.g. 0x1A) instead of decoding them as 20. */
+    for (int i = 0; i < 7; i++) {
+        if (i == 3) continue; /* day-of-week */
+        uint8_t v = r[i];
+        if (i == 0) v &= 0x7F;
+        if (i == 2) v &= 0x3F;
+        if (i == 4) v &= 0x3F;
+        if (i == 5) v &= 0x1F;
+        if ((v & 0x0F) > 9 || (v >> 4) > 9) return ESP_ERR_INVALID_RESPONSE;
     }
 
     struct tm tm = {0};
@@ -127,6 +165,10 @@ esp_err_t ds3231_get_unix(int64_t *unix_sec) {
     tm.tm_mon = bcd2bin(r[5] & 0x1F) - 1;
     /* Lab convention: year register = 00–99 → 2000–2099 (UTC). */
     tm.tm_year = (2000 + bcd2bin(r[6])) - 1900;
+
+    if (tm.tm_sec > 59 || tm.tm_min > 59 || tm.tm_hour > 23 ||
+        tm.tm_mday < 1 || tm.tm_mday > 31 || tm.tm_mon < 0 || tm.tm_mon > 11)
+        return ESP_ERR_INVALID_RESPONSE;
 
     time_t t = tm_to_unix_utc(&tm);
     if (t < 1700000000) return ESP_ERR_INVALID_STATE;

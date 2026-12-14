@@ -22,6 +22,7 @@ typedef struct {
     uint16_t received;
     uint8_t next_seq;
     uint8_t pending_cmd;
+    uint32_t approval_nonce;
     uint8_t buffer[CTAPHID_MAX_MSG];
     ctaphid_emit_t emit;
     ctaphid_random_t random;
@@ -34,3 +35,5 @@ void ctaphid_tick(ctaphid_t *h, uint32_t ms);
 
 /* Fresh button press after request; never pre-authorizes operations. */
 void ctaphid_touch(ctaphid_t *h, uint32_t ms);
+bool ctaphid_touch_for_nonce(ctaphid_t *h, uint32_t nonce, uint32_t ms);
+bool ctaphid_reject_for_nonce(ctaphid_t *h, uint32_t nonce);

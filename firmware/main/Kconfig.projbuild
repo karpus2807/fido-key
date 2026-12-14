@@ -19,7 +19,7 @@ menu "Fidokey / FIDO2 lab - board"
         range 1 48
         help
             Digital output from a 3-pin touch module (VCC/GND/I/O).
-            Default GPIO1. Do not use 0 (BOOT), 19/20 (USB), 21/47 (PN532 I2C),
+            Default GPIO1. Do not use 0 (BOOT), 19/20 (USB), 21/47 (DS3231 I2C),
             35-37 (PSRAM), or 45 (strapping).
 
     config FIDOKEY_UP_ACTIVE_HIGH
@@ -36,7 +36,7 @@ menu "Fidokey PN532 (Phase 2 bring-up)"
         bool "Probe PN532 on boot (I2C GetFirmwareVersion)"
         default n
         help
-            Deferred while OLED/FIDO UI ships. NFC bring-up later.
+            Off by default: NFC is deferred until a genuine PN532 is available.
 
     choice FIDOKEY_PN532_PINS
         prompt "PN532 I2C pins"

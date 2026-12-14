@@ -1,8 +1,8 @@
 #include "ctaphid.h"
 #include "fido_engine.h"
 #include "fido_crypto.h"
-#include "ui.h"
 #include <string.h>
+#include "esp_timer.h"
 
 #define CMD_PING    0x01
 #define CMD_MSG     0x03
@@ -34,6 +34,7 @@ static bool known(const ctaphid_t *h, uint32_t cid) {
 }
 static void reset_pending(ctaphid_t *h) {
     h->active_cid=0; h->received=0; h->expected=0; h->next_seq=0; h->pending_cmd=0;
+    h->approval_nonce=0;
     h->waiting_for_touch=false;h->last_keepalive_ms=0;
     memset(h->buffer,0,sizeof(h->buffer));
 }
@@ -94,6 +95,24 @@ static uint32_t allocate(ctaphid_t *h, uint32_t ms) {
 void ctaphid_init(ctaphid_t *h,ctaphid_emit_t emit,ctaphid_random_t random,void *ctx) {
     memset(h,0,sizeof(*h)); h->emit=emit; h->random=random; h->ctx=ctx;
 }
+/* CTAPHID_KEEPALIVE(PROCESSING) while a long synchronous CBOR command (PIN
+ * PBKDF2) runs in this task. Rate-limited to one per 100 ms. */
+typedef struct { ctaphid_t *h; uint32_t cid; int64_t last_us; } ka_ctx_t;
+static void ka_progress(void *arg) {
+    ka_ctx_t *k = (ka_ctx_t *)arg;
+    int64_t now = esp_timer_get_time();
+    if (now - k->last_us < 100000) return;
+    k->last_us = now;
+    const uint8_t status = 0x01; /* PROCESSING */
+    reply(k->h, k->cid, CMD_KEEPALIVE, &status, 1);
+}
+static void execute_with_keepalive(ctaphid_t *h, uint32_t cid, const uint8_t *p, uint16_t len,
+                                   bool touch, uint8_t *out, size_t *out_n) {
+    ka_ctx_t k = {.h = h, .cid = cid, .last_us = esp_timer_get_time()};
+    fc_set_progress_cb(ka_progress, &k);
+    fido_execute(p, len, touch, out, out_n);
+    fc_set_progress_cb(NULL, NULL);
+}
 /* The user-presence wait is a non-blocking state machine. USB events and CANCEL
  * continue to be processed while CTAPHID_KEEPALIVE(UP_NEEDED) is emitted. */
 static void process(ctaphid_t *h) {
@@ -103,18 +122,26 @@ static void process(ctaphid_t *h) {
     if(h->pending_cmd==CMD_CBOR){
         if(fc_is_unlocked() && len>0 &&
            (p[0]==0x01 || (p[0]==0x02 && !fido_is_preflight(p,len)))){
+            /* Validate the request before asking for touch: run it as a dry
+             * check (touch_confirmed=false). Only CTAP2_ERR_UP_REQUIRED means
+             * the request is well-formed and merely needs user presence. */
+            uint8_t pre[CTAPHID_MAX_MSG];size_t pre_n=0;
+            fido_execute(p,len,false,pre,&pre_n);
+            if (pre_n==0 || pre[0]!=0x3b) {
+                reply(h,cid,CMD_CBOR,pre,pre_n);
+                reset_pending(h);
+                return;
+            }
             h->waiting_for_touch=true; /* Only a NEW edge can finish it. */
-            if (p[0]==0x01) ui_show_touch(UI_TOUCH_REGISTER);
-            else ui_show_touch(UI_TOUCH_ASSERT);
+            h->approval_nonce = h->random(h->ctx);
+            if (!h->approval_nonce) h->approval_nonce = 1;
             return;
         }
         uint8_t response[CTAPHID_MAX_MSG];size_t size=0;
-        fido_execute(p,len,false,response,&size);
-        if (size && response[0]!=0) ui_show_err(response[0]);
+        execute_with_keepalive(h,cid,p,len,false,response,&size);
         reply(h,cid,CMD_CBOR,response,size);
     }else if(h->pending_cmd==CMD_PING){reply(h,cid,CMD_PING,p,len);}
     else if(h->pending_cmd==CMD_WINK && len==0){
-        ui_show_wink();
         reply(h,cid,CMD_WINK,NULL,0);
     }
     else if(h->pending_cmd==CMD_WINK){err(h,cid,ERROR_INVALID_LEN);}
@@ -122,21 +149,29 @@ static void process(ctaphid_t *h) {
     reset_pending(h);
 }
 void ctaphid_touch(ctaphid_t *h,uint32_t ms){
+    ctaphid_touch_for_nonce(h, 0, ms);
+}
+bool ctaphid_touch_for_nonce(ctaphid_t *h,uint32_t nonce,uint32_t ms){
+    if (nonce && nonce != h->approval_nonce) return false;
     if(!h->active_cid || !h->waiting_for_touch ||
-       (uint32_t)(ms-h->started_ms)<120u)return;
+       (uint32_t)(ms-h->started_ms)<120u)return false;
     uint8_t response[CTAPHID_MAX_MSG];size_t size=0;
     uint32_t cid=h->active_cid;
     uint8_t cmd=h->buffer[0];
     fido_execute(h->buffer,h->expected,true,response,&size);
-    if (size==0 || response[0]!=0) {
-        ui_show_err(size ? response[0] : 0x3F);
-    } else if (cmd==0x01) {
-        ui_show_ok("Registered");
-    } else {
-        ui_show_ok("Signed");
-    }
+    (void)cmd;
     reply(h,cid,CMD_CBOR,response,size);
     reset_pending(h);
+    return true;
+}
+bool ctaphid_reject_for_nonce(ctaphid_t *h, uint32_t nonce) {
+    if (!nonce || !h->active_cid || !h->waiting_for_touch ||
+        nonce != h->approval_nonce) return false;
+    uint32_t cid = h->active_cid;
+    const uint8_t status = 0x27; /* CTAP2_ERR_OPERATION_DENIED */
+    reply(h, cid, CMD_CBOR, &status, 1);
+    reset_pending(h);
+    return true;
 }
 void ctaphid_tick(ctaphid_t *h,uint32_t ms){
     if(!h->active_cid)return;
@@ -146,7 +181,6 @@ void ctaphid_tick(ctaphid_t *h,uint32_t ms){
             uint32_t cid=h->active_cid;
             const uint8_t status=0x2f; /* CTAP2_ERR_USER_ACTION_TIMEOUT */
             reset_pending(h);
-            ui_show_err(status);
             reply(h,cid,CMD_CBOR,&status,1);return;
         }
         if((uint32_t)(ms-h->last_keepalive_ms)>=100u){
@@ -180,14 +214,17 @@ void ctaphid_receive(ctaphid_t *h,const uint8_t f[CTAPHID_FRAME_SIZE],uint32_t m
             if (!allocated) {err(h,cid,ERROR_BUSY);return;}
             uint8_t v[17]={0}; memcpy(v,f+7,8); put_be32(v+8,allocated);
             v[12]=2; v[13]=0; v[14]=1; v[15]=0;
-            v[16]=0x04|0x08; /* CBOR soportado, CTAP1_MSG no soportado */
+            v[16]=0x01|0x04|0x08; /* WINK + CBOR soportado, CTAP1_MSG no soportado */
             reply(h,cid,CMD_INIT,v,sizeof(v)); return;
         }
         if (!known(h,cid)) {err(h,cid,ERROR_INVALID_CHANNEL);return;}
         if (cmd==CMD_CANCEL) {
             if(cid==h->active_cid && h->waiting_for_touch && len==0) {
-                reset_pending(h); /* CTAPHID_CANCEL itself has no response */
-                ui_show_idle();
+                /* CTAPHID_CANCEL while waiting for user presence: the pending
+                 * CBOR request is answered with CTAP2_ERR_KEEPALIVE_CANCEL. */
+                const uint8_t status=0x2d;
+                reset_pending(h);
+                reply(h,cid,CMD_CBOR,&status,1);
             }
             return;
         }
@@ -201,7 +238,8 @@ void ctaphid_receive(ctaphid_t *h,const uint8_t f[CTAPHID_FRAME_SIZE],uint32_t m
         if (h->received==h->expected) process(h);
     } else {
         if (!known(h,cid)) {err(h,cid,ERROR_INVALID_CHANNEL);return;}
-        if (!h->active_cid || cid!=h->active_cid) {err(h,cid,ERROR_INVALID_SEQ);return;}
+        /* Spec: a continuation packet for a channel that is not expecting one is ignored. */
+        if (!h->active_cid || cid!=h->active_cid) {return;}
         if (f[4]!=h->next_seq) {
             reset_pending(h);err(h,cid,ERROR_INVALID_SEQ);return;
         }

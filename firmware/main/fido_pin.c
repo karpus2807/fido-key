@@ -1,5 +1,6 @@
 /* CTAP 2.0 clientPIN protocol 1. LAB-ONLY. No flash/eFuse-stored AES key. */
 #include "fido_pin.h"
+#include "nvs.h"
 #include "fido_crypto.h"
 #include <string.h>
 #include "esp_err.h"
@@ -103,18 +104,17 @@ static bool pin_utf8_length(const uint8_t pin[64],size_t *length){
     *length=n;return true;
 }
 static void reset_pin_token(void){fc_random(token,sizeof(token));token_issued=false;}
-bool fp_verify_auth(const uint8_t hash[32],const uint8_t *param,size_t len){
+static bool fp_verify_auth_nolock(const uint8_t hash[32],const uint8_t *param,size_t len){
     uint8_t mac[32]={0};
     bool ok=token_issued && len==16 && hmac_bytes(token,sizeof(token),hash,32,mac) &&
             constant_time_eq(mac,param,16);
     mbedtls_platform_zeroize(mac,sizeof(mac));
     return ok;
 }
-static uint8_t bad_pin(void){
-    uint8_t tries=fc_pin_retries();
-    if(tries>0){tries--;if(!fc_pin_set_retries(tries))return FP_OTHER;}
+/* Retries were already decremented (and persisted) before the compare. */
+static uint8_t bad_pin_charged(uint8_t tries_left){
     failed_since_power_on++;
-    if(tries==0)return FP_PIN_BLOCKED;
+    if(tries_left==0)return FP_PIN_BLOCKED;
     if(failed_since_power_on>=3)return FP_PIN_AUTH_BLOCKED;
     return FP_PIN_INVALID;
 }
@@ -123,7 +123,7 @@ static void pin_response(uint8_t *out,size_t *olen,const uint8_t *data,size_t n,
     cb_head(&w,5,1);cb_int(&w,key);cb_bstr(&w,data,n);
     if(w.ok)*olen=w.n+1;else error(out,olen,FP_OTHER);
 }
-void fp_execute(const cb_value *req,uint8_t out[1024],size_t *olen){
+static void fp_execute_nolock(const cb_value *req,uint8_t out[1024],size_t *olen){
     cb_value v;int64_t cmd,protocol;
     error(out,olen,FP_MISSING);
     if(!cb_map_int(req,1,&v)||!cb_integer(&v,&protocol)||protocol!=1){error(out,olen,FP_PROTOCOL);return;}
@@ -187,9 +187,21 @@ void fp_execute(const cb_value *req,uint8_t out[1024],size_t *olen){
             if(!cb_map_int(req,6,&hash_enc)||!cb_bytes(&hash_enc,&hash,&hash_n)||hash_n!=16){status=FP_MISSING;goto done;}
         }
         if(!aes_cbc(shared,hash,old_pin_hash,16,false)){status=FP_OTHER;goto done;}
+        /* Power-cut safe: charge the attempt in NVS BEFORE comparing, so cutting
+         * power during the (slow) check cannot give a free guess. */
+        uint8_t tries_before=fc_pin_retries();
+        if(tries_before==0){status=FP_PIN_BLOCKED;goto done;}
+        if(!fc_pin_set_retries((uint8_t)(tries_before-1))){
+            /* Could not persist the decrement: refuse to compare, but still
+             * count it for this power cycle. */
+            failed_since_power_on++;
+            reset_pin_token();clear_ephemeral();
+            status=FP_OTHER;goto done;
+        }
         if(!fc_unlock_hash(old_pin_hash)){
             reset_pin_token();
-            status=bad_pin();
+            clear_ephemeral(); /* the platform must fetch a new keyAgreement */
+            status=bad_pin_charged((uint8_t)(tries_before-1));
             goto done;
         }
         failed_since_power_on=0;
@@ -197,10 +209,12 @@ void fp_execute(const cb_value *req,uint8_t out[1024],size_t *olen){
     }
     if(cmd==3){
         if(!fc_set_passphrase_hash(new_hash)){status=FP_OTHER;goto done;}
+        fp_lab_custom_set(true);
         /* Protect against using the just-created root until a real PIN token. */
         fc_lock();reset_pin_token();status=FP_OK;
     }else if(cmd==4){
         if(!fc_change_passphrase_hash(old_pin_hash,new_hash)){status=FP_OTHER;goto done;}
+        fp_lab_custom_set(true);
         reset_pin_token();fc_lock();status=FP_OK;
     }else{
         uint8_t encrypted[32];
@@ -248,7 +262,7 @@ static bool lab_pin_hash16(const char *pin,uint8_t out16[16]){
     return ok;
 }
 
-esp_err_t fp_lab_set_pin(const char *pin){
+static esp_err_t fp_lab_set_pin_nolock(const char *pin){
     if(fc_is_configured())return ESP_ERR_INVALID_STATE;
     uint8_t h[16]={0};
     if(!lab_pin_hash16(pin,h))return ESP_ERR_INVALID_ARG;
@@ -261,22 +275,102 @@ esp_err_t fp_lab_set_pin(const char *pin){
     return ESP_OK;
 }
 
-esp_err_t fp_lab_change_pin(const char *old_pin,const char *new_pin){
+static esp_err_t fp_lab_change_pin_nolock(const char *old_pin,const char *new_pin){
     if(!fc_is_configured())return ESP_ERR_INVALID_STATE;
-    uint8_t oldh[16]={0},newh[16]={0},full[32]={0};
+    /* Same retry policy as the USB CTAP changePIN path. */
+    if(fc_pin_retries()==0)return ESP_ERR_NOT_ALLOWED;          /* permanently blocked */
+    if(failed_since_power_on>=3)return ESP_ERR_NOT_FINISHED;    /* power-cycle required */
+    uint8_t oldh[16]={0},newh[16]={0};
     if(!lab_pin_hash16(old_pin,oldh))return ESP_ERR_INVALID_ARG;
     /* new pin uses same policy via lab_pin_hash16 */
     if(!lab_pin_hash16(new_pin,newh)){
         mbedtls_platform_zeroize(oldh,sizeof(oldh));
         return ESP_ERR_INVALID_ARG;
     }
+    /* Decrement the persistent counter BEFORE comparing (power-cut safe). */
+    uint8_t tries=fc_pin_retries();
+    if(tries==0){
+        mbedtls_platform_zeroize(oldh,sizeof(oldh));
+        mbedtls_platform_zeroize(newh,sizeof(newh));
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    tries--;
+    if(!fc_pin_set_retries(tries)){
+        mbedtls_platform_zeroize(oldh,sizeof(oldh));
+        mbedtls_platform_zeroize(newh,sizeof(newh));
+        return ESP_FAIL; /* counter not persisted: do not compare */
+    }
+    if(!fc_check_hash(oldh)){
+        mbedtls_platform_zeroize(oldh,sizeof(oldh));
+        mbedtls_platform_zeroize(newh,sizeof(newh));
+        failed_since_power_on++;
+        return tries==0 ? ESP_ERR_NOT_ALLOWED : ESP_ERR_INVALID_RESPONSE;
+    }
+    failed_since_power_on=0;
+    if(!fc_pin_set_retries(8)){
+        mbedtls_platform_zeroize(oldh,sizeof(oldh));
+        mbedtls_platform_zeroize(newh,sizeof(newh));
+        return ESP_FAIL;
+    }
     /* fc_change expects 16-byte hashes (same as CTAP pinHash) */
     bool ok=fc_change_passphrase_hash(oldh,newh);
     mbedtls_platform_zeroize(oldh,sizeof(oldh));
     mbedtls_platform_zeroize(newh,sizeof(newh));
-    mbedtls_platform_zeroize(full,sizeof(full));
     if(!ok)return ESP_FAIL;
     reset_pin_token();
     fc_lock();
     return ESP_OK;
+}
+
+static bool fp_lab_pin_matches_nolock(const char *pin){
+    if(!fc_is_configured())return false;
+    uint8_t h[16]={0};
+    bool ok=lab_pin_hash16(pin,h) && fc_check_hash(h);
+    mbedtls_platform_zeroize(h,sizeof(h));
+    return ok;
+}
+
+int fp_lab_custom_get(void){
+    nvs_handle_t h;uint8_t v=0;
+    if(nvs_open("fido_lab",NVS_READONLY,&h)!=ESP_OK)return -1;
+    esp_err_t e=nvs_get_u8(h,"pin_custom",&v);
+    nvs_close(h);
+    return e==ESP_OK ? (v?1:0) : -1;
+}
+void fp_lab_custom_set(bool custom){
+    nvs_handle_t h;
+    if(nvs_open("fido_lab",NVS_READWRITE,&h)!=ESP_OK)return;
+    if(nvs_set_u8(h,"pin_custom",custom?1:0)==ESP_OK)(void)nvs_commit(h);
+    nvs_close(h);
+}
+
+/* Public entry points take the shared FIDO/web state lock (see fc_state_lock). */
+void fp_execute(const cb_value *req,uint8_t out[1024],size_t *olen){
+    fc_state_lock();
+    fp_execute_nolock(req,out,olen);
+    fc_state_unlock();
+}
+bool fp_verify_auth(const uint8_t hash[32],const uint8_t *param,size_t len){
+    fc_state_lock();
+    bool r=fp_verify_auth_nolock(hash,param,len);
+    fc_state_unlock();
+    return r;
+}
+esp_err_t fp_lab_set_pin(const char *pin){
+    fc_state_lock();
+    esp_err_t r=fp_lab_set_pin_nolock(pin);
+    fc_state_unlock();
+    return r;
+}
+esp_err_t fp_lab_change_pin(const char *old_pin,const char *new_pin){
+    fc_state_lock();
+    esp_err_t r=fp_lab_change_pin_nolock(old_pin,new_pin);
+    fc_state_unlock();
+    return r;
+}
+bool fp_lab_pin_matches(const char *pin){
+    fc_state_lock();
+    bool r=fp_lab_pin_matches_nolock(pin);
+    fc_state_unlock();
+    return r;
 }

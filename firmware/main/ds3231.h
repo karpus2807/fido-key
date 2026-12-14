@@ -7,8 +7,8 @@
 extern "C" {
 #endif
 
-/* DS3231 on shared OLED I2C (SDA21/SCL47), addr 0x68.
- * Stores UTC. Call after OLED init so the bus exists. */
+/* DS3231 on I2C SDA=GPIO21 / SCL=GPIO47, addr 0x68.
+ * Stores UTC. Absence is normal until the module is fitted. */
 
 esp_err_t ds3231_init(void);
 bool ds3231_ready(void);

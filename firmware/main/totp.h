@@ -8,8 +8,10 @@
 extern "C" {
 #endif
 
-#define TOTP_MAX_ACCOUNTS 25
+#define TOTP_MAX_ACCOUNTS 30
 #define TOTP_NAME_LEN     16
+#define TOTP_ISSUER_LEN   40
+#define TOTP_ACCOUNT_LEN  48
 #define TOTP_SECRET_MAX   64
 #define TOTP_PERIOD_SEC   30
 #define TOTP_DIGITS       6
@@ -29,13 +31,39 @@ typedef struct {
     bool used;
 } totp_account_t;
 
+/* Sidecar labels (separate NVS key). Never stored in the acc30 secret blob. */
+typedef struct {
+    char issuer[TOTP_ISSUER_LEN];
+    char account[TOTP_ACCOUNT_LEN];
+    uint8_t digits;   /* 6 */
+    uint8_t algo;     /* 0 = SHA1 */
+    uint16_t period;  /* 30 */
+} totp_label_t;
+
 esp_err_t totp_store_init(void);
 int totp_store_count(void);
 bool totp_store_get(int idx, totp_account_t *out);
 esp_err_t totp_store_add(const char *name, const char *base32_secret); /* TOTP */
 esp_err_t hotp_store_add(const char *name, const char *base32_secret, uint64_t start_counter);
+esp_err_t totp_store_add_ex(const char *name, const char *base32_secret,
+                            const char *issuer, const char *account,
+                            otp_kind_t kind, uint8_t digits, uint16_t period,
+                            uint64_t start_counter);
+bool totp_store_get_label(int idx, totp_label_t *out);
+/* Update issuer/account only. Never reads or changes the secret. */
+esp_err_t totp_store_set_label(int idx, const char *issuer, const char *account);
+/* Bumped when labels or the account set change; used to refresh the display. */
+uint32_t totp_store_label_rev(void);
+/* Log per-account name/issuer/account LENGTHS and first/last chars only. Never secrets or codes. */
+void totp_store_log_labels(void);
+/* heading is "issuer · account", or the short name, never a secret. */
+void totp_format_heading(const totp_account_t *acc, const totp_label_t *lbl,
+                         char *out, size_t out_len);
 esp_err_t totp_store_del(int idx);
 esp_err_t totp_store_clear(void);
+/* Factory reset only: take the store lock (bounded) and never release it, so no
+ * OTP NVS write is in flight while NVS is erased. True if the lock was taken. */
+bool totp_store_quiesce(uint32_t ms);
 
 /* TOTP: time-based. HOTP: uses acc->counter (does not advance). */
 int totp_code_now(const totp_account_t *acc, int64_t unix_sec);

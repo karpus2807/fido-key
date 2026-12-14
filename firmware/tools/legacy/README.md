@@ -1,5 +1,7 @@
 # Legacy integration scripts
 
-These scripts came from earlier CTAP2 bring-up stages. They are kept for historical/debugging value but are **not** the canonical v0.3 PIN/`credProtect` validation path.
+Early CTAP2 bring-up scripts, kept for history and debugging. They do **not** perform the `clientPIN` exchange that a
+powered-on Fidokey requires, so they cannot validate the current firmware.
 
-In particular, they do not drive the full `clientPIN` exchange required to unlock a freshly powered v0.3 authenticator. Prefer Chromium/WebAuthn, `fido2-token`, and OpenSSH for end-to-end validation of this snapshot.
+For end-to-end checks use Chromium/WebAuthn (https://webauthn.io), `fido2-token`, or OpenSSH `ecdsa-sk`. For a read-only check use
+`../probar_host.py`.

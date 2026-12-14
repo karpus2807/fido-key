@@ -4,11 +4,21 @@
 #include <stdint.h>
 #define FIDO_ID_LEN 33
 bool fc_init(void);
+void fc_state_lock(void);
+void fc_state_unlock(void);
+/* Bounded version of fc_state_lock(); true when the lock was taken. */
+bool fc_state_lock_timeout(uint32_t ms);
 bool fc_is_configured(void);
 bool fc_is_unlocked(void);
+/* Optional progress callback invoked periodically during the PIN key derivation
+ * (PBKDF2). It only fires in the task that registered it; pass NULL to clear. */
+typedef void (*fc_progress_cb_t)(void *ctx);
+void fc_set_progress_cb(fc_progress_cb_t cb, void *ctx);
 void fc_lock(void);
 bool fc_set_passphrase_hash(const uint8_t pin_hash[16]);
 bool fc_unlock_hash(const uint8_t pin_hash[16]);
+/* True if pin_hash opens the stored record. Does not touch unlock state or retries. */
+bool fc_check_hash(const uint8_t pin_hash[16]);
 bool fc_change_passphrase_hash(const uint8_t old_hash[16],const uint8_t new_hash[16]);
 uint8_t fc_pin_retries(void);
 bool fc_pin_set_retries(uint8_t n);

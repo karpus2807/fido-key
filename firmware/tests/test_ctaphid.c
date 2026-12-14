@@ -25,13 +25,23 @@ int main(void){
     f[7]=1;nframes=0;ctaphid_receive(&h,f,300);
     assert(h.waiting_for_touch&&nframes==0);
     ctaphid_tick(&h,410);assert(nframes==1&&frames[0][4]==0xbb&&frames[0][7]==2);
-    ctaphid_touch(&h,450);assert(!h.waiting_for_touch&&nframes==2&&frames[1][4]==0x90);
+    uint32_t nonce=h.approval_nonce;
+    assert(nonce!=0);
+    assert(!ctaphid_touch_for_nonce(&h,nonce+1,450));
+    assert(h.waiting_for_touch);
+    assert(ctaphid_touch_for_nonce(&h,nonce,450));
+    assert(!h.waiting_for_touch&&nframes==2&&frames[1][4]==0x90);
     nframes=0;ctaphid_receive(&h,f,600);assert(h.waiting_for_touch);
     f[4]=0x91;f[6]=0;ctaphid_receive(&h,f,610);assert(!h.waiting_for_touch);
     nframes=0;f[4]=0x90;f[6]=1;f[7]=2;ctaphid_receive(&h,f,800);
     ctaphid_tick(&h,30900);assert(!h.waiting_for_touch&&nframes>0);
     assert(frames[nframes-1][7]==0x2f);
-    puts("PASS: CTAPHID INIT, CBOR, keepalive, touch, cancel, timeout");
+    nframes=0;f[4]=0x90;f[6]=1;f[7]=2;ctaphid_receive(&h,f,31000);
+    nonce=h.approval_nonce;
+    assert(!ctaphid_reject_for_nonce(&h,nonce+1));
+    assert(ctaphid_reject_for_nonce(&h,nonce));
+    assert(!h.waiting_for_touch && frames[0][4]==0x90 && frames[0][7]==0x27);
+    puts("PASS: CTAPHID INIT, CBOR, keepalive, touch, nonce approval/rejection, cancel, timeout");
 }
 
 /* Mock seed state for CTAPHID-only tests. */

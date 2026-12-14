@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "admin_store.h"
@@ -14,15 +15,20 @@
 #include "fido_pin.h"
 #include "net_mgr.h"
 #include "totp.h"
+#include "otp_kbd.h"
 
 static const char *TAG = "web";
 static httpd_handle_t s_srv;
 static httpd_handle_t s_srv_ssl;
 
-extern const char web_admin_html_start[] asm("_binary_web_admin_html_start");
-extern const char web_admin_html_end[] asm("_binary_web_admin_html_end");
-extern const char jsqr_min_js_start[] asm("_binary_jsQR_min_js_start");
-extern const char jsqr_min_js_end[] asm("_binary_jsQR_min_js_end");
+extern const uint8_t web_admin_html_gz_start[] asm("_binary_web_admin_html_gz_start");
+extern const uint8_t web_admin_html_gz_end[] asm("_binary_web_admin_html_gz_end");
+extern const uint8_t jsqr_min_js_gz_start[] asm("_binary_jsQR_min_js_gz_start");
+extern const uint8_t jsqr_min_js_gz_end[] asm("_binary_jsQR_min_js_gz_end");
+extern const uint8_t zxing_reader_js_gz_start[] asm("_binary_zxing_reader_js_gz_start");
+extern const uint8_t zxing_reader_js_gz_end[] asm("_binary_zxing_reader_js_gz_end");
+extern const uint8_t zxing_reader_wasm_gz_start[] asm("_binary_zxing_reader_wasm_gz_start");
+extern const uint8_t zxing_reader_wasm_gz_end[] asm("_binary_zxing_reader_wasm_gz_end");
 extern const unsigned char servercert_pem_start[] asm("_binary_servercert_pem_start");
 extern const unsigned char servercert_pem_end[] asm("_binary_servercert_pem_end");
 extern const unsigned char prvtkey_pem_start[] asm("_binary_prvtkey_pem_start");
@@ -132,18 +138,76 @@ static bool json_int(const char *body, const char *key, long long *out) {
     return true;
 }
 
+static void apply_httpd_tuning(httpd_config_t *cfg) {
+    cfg->max_uri_handlers = 32;
+    cfg->lru_purge_enable = true;
+    /* ESP-IDF caps this at 9 on this config (3 used internally). 7 is the proven default. */
+    cfg->max_open_sockets = 7;
+    cfg->recv_wait_timeout = 10;
+    cfg->send_wait_timeout = 30; /* 409KB wasm over SoftAP can exceed the 5s default */
+    cfg->keep_alive_enable = true;
+    cfg->keep_alive_idle = 5;
+    cfg->keep_alive_interval = 2;
+    cfg->keep_alive_count = 3;
+}
+
+static esp_err_t send_gzip(httpd_req_t *req, const char *type, const char *cache,
+                           const uint8_t *start, const uint8_t *end) {
+    const size_t len = (size_t)(end - start);
+    char etag[32];
+    snprintf(etag, sizeof(etag), "\"%zu\"", len);
+
+    char inm[64] = {0};
+    if (httpd_req_get_hdr_value_str(req, "If-None-Match", inm, sizeof(inm)) == ESP_OK &&
+        inm[0] && strcmp(inm, etag) == 0) {
+        httpd_resp_set_status(req, "304 Not Modified");
+        httpd_resp_set_hdr(req, "ETag", etag);
+        httpd_resp_set_hdr(req, "Cache-Control", cache);
+        return httpd_resp_send(req, NULL, 0);
+    }
+
+    httpd_resp_set_type(req, type);
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Vary", "Accept-Encoding");
+    httpd_resp_set_hdr(req, "Cache-Control", cache);
+    httpd_resp_set_hdr(req, "ETag", etag);
+
+    /* Send in large chunks so a short socket timeout cannot stall the whole worker
+     * on one giant write, and so other keep-alive requests can proceed sooner. */
+    const size_t CHUNK = 16384;
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > CHUNK) n = CHUNK;
+        if (httpd_resp_send_chunk(req, (const char *)start + off, n) != ESP_OK) {
+            httpd_resp_send_chunk(req, NULL, 0);
+            return ESP_FAIL;
+        }
+        off += n;
+    }
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static const char *ASSET_CACHE = "public, max-age=31536000, immutable";
+
 static esp_err_t root_get(httpd_req_t *req) {
-    const size_t len = (size_t)(web_admin_html_end - web_admin_html_start);
-    httpd_resp_set_type(req, "text/html");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, web_admin_html_start, len);
+    return send_gzip(req, "text/html", "no-store",
+                     web_admin_html_gz_start, web_admin_html_gz_end);
 }
 
 static esp_err_t jsqr_get(httpd_req_t *req) {
-    const size_t len = (size_t)(jsqr_min_js_end - jsqr_min_js_start);
-    httpd_resp_set_type(req, "application/javascript");
-    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
-    return httpd_resp_send(req, jsqr_min_js_start, len);
+    return send_gzip(req, "application/javascript", ASSET_CACHE,
+                     jsqr_min_js_gz_start, jsqr_min_js_gz_end);
+}
+
+static esp_err_t zxing_js_get(httpd_req_t *req) {
+    return send_gzip(req, "application/javascript", ASSET_CACHE,
+                     zxing_reader_js_gz_start, zxing_reader_js_gz_end);
+}
+
+static esp_err_t zxing_wasm_get(httpd_req_t *req) {
+    return send_gzip(req, "application/wasm", ASSET_CACHE,
+                     zxing_reader_wasm_gz_start, zxing_reader_wasm_gz_end);
 }
 
 static esp_err_t api_login(httpd_req_t *req) {
@@ -180,15 +244,15 @@ static esp_err_t api_status(httpd_req_t *req) {
     net_mgr_get_status(&net);
     ble_ctrl_get_status(&ble);
     battery_get(&bat);
-    char buf[900];
+    char buf[1024];
     snprintf(buf, sizeof(buf),
              "{\"ok\":true,\"default_admin\":%s,\"time_set\":%s,\"unix\":%lld,\"sntp\":%s,"
              "\"rtc\":%s,\"rtc_osf\":%s,\"rtc_status\":\"%s\","
              "\"pin_set\":%s,\"pin_retries\":%u,\"otp_count\":%d,"
              "\"battery\":{\"percent\":%d,\"mv\":%d,\"state\":\"%s\",\"usb_power\":%s,\"max17048\":%s},"
              "\"wifi\":{\"ap_up\":%s,\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\","
-             "\"sta_up\":%s,\"sta_got_ip\":%s,\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"rssi\":%d},"
-             "\"ble\":{\"enabled\":%s,\"advertising\":%s,\"connected\":%s,\"name\":\"%s\",\"addr\":\"%s\"}}",
+             "\"sta_en\":%s,\"sta_up\":%s,\"sta_got_ip\":%s,\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"rssi\":%d},"
+             "\"ble\":{\"enabled\":%s,\"advertising\":%s,\"connected\":%s,\"name\":\"%s\",\"addr\":\"%s\"},\"type_enter\":%s}",
              admin_is_default_password() ? "true" : "false",
              totp_time_is_set() ? "true" : "false",
              (long long)totp_time_unix(),
@@ -203,10 +267,12 @@ static esp_err_t api_status(httpd_req_t *req) {
              bat.usb_power ? "true" : "false",
              bat.max17048 ? "true" : "false",
              net.ap_up ? "true" : "false", net.ap_ssid, net.ap_ip,
+             net.sta_enabled ? "true" : "false",
              net.sta_up ? "true" : "false", net.sta_got_ip ? "true" : "false",
              net.sta_ssid, net.sta_ip, (int)net.rssi,
              ble.enabled ? "true" : "false", ble.advertising ? "true" : "false",
-             ble.connected ? "true" : "false", ble.name, ble.addr);
+             ble.connected ? "true" : "false", ble.name, ble.addr,
+             otp_kbd_enter_enabled() ? "true" : "false");
     return send_json(req, buf);
 }
 
@@ -257,13 +323,46 @@ static esp_err_t api_wifi_scan(httpd_req_t *req) {
 
 static esp_err_t api_wifi_connect(httpd_req_t *req) {
     if (!require_auth(req)) return ESP_OK;
-    char body[192];
-    if (read_body(req, body, sizeof(body)) != ESP_OK)
+    char *body = malloc(4096);
+    if (!body) return send_json(req, "{\"ok\":false,\"error\":\"oom\"}");
+    if (read_body(req, body, 4096) != ESP_OK) {
+        free(body);
         return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
-    char ssid[33] = {0}, pass[65] = {0};
-    json_str(body, "ssid", ssid, sizeof(ssid));
-    json_str(body, "pass", pass, sizeof(pass));
-    esp_err_t e = net_mgr_sta_connect(ssid, pass);
+    }
+    net_sta_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.authmode = NET_AUTH_AUTO;
+    json_str(body, "ssid", cfg.ssid, sizeof(cfg.ssid));
+    json_str(body, "pass", cfg.password, sizeof(cfg.password));
+    json_str(body, "password", cfg.password, sizeof(cfg.password));
+    json_str(body, "identity", cfg.identity, sizeof(cfg.identity));
+    json_str(body, "username", cfg.username, sizeof(cfg.username));
+    json_str(body, "anonymous", cfg.anonymous, sizeof(cfg.anonymous));
+    char eap[16] = {0}, phase2[16] = {0};
+    json_str(body, "eap", eap, sizeof(eap));
+    json_str(body, "phase2", phase2, sizeof(phase2));
+    if (!strcmp(eap, "ttls") || !strcmp(eap, "TTLS")) cfg.eap = NET_EAP_TTLS;
+    if (!strcmp(phase2, "pap") || !strcmp(phase2, "PAP")) cfg.phase2 = NET_PHASE2_PAP;
+    bool b = false;
+    if (json_bool(body, "enterprise", &b)) cfg.enterprise = b ? 1 : 0;
+    if (json_bool(body, "hidden", &b)) cfg.hidden = b ? 1 : 0;
+    if (json_bool(body, "validate", &b)) cfg.validate_ca = b ? 1 : 0;
+    long long auth = -1;
+    if (json_int(body, "auth", &auth) && auth >= 0 && auth <= 255)
+        cfg.authmode = (uint8_t)auth;
+    char ca[NET_CA_MAX + 1];
+    ca[0] = 0;
+    if (json_str(body, "ca", ca, sizeof(ca)) && ca[0])
+        (void)net_mgr_sta_set_ca_cert(ca, strlen(ca));
+    else if (!cfg.validate_ca)
+        (void)net_mgr_sta_set_ca_cert(NULL, 0);
+    memset(ca, 0, sizeof(ca));
+    memset(body, 0, 4096);
+    free(body);
+    if (!cfg.ssid[0])
+        return send_json(req, "{\"ok\":false,\"error\":\"ssid\"}");
+    esp_err_t e = net_mgr_sta_connect_cfg(&cfg);
+    memset(&cfg, 0, sizeof(cfg));
     return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"connect\"}");
 }
 
@@ -277,6 +376,17 @@ static esp_err_t api_wifi_forget(httpd_req_t *req) {
     if (!require_auth(req)) return ESP_OK;
     net_mgr_sta_forget();
     return send_json(req, "{\"ok\":true}");
+}
+
+static esp_err_t api_wifi_sta(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    char body[64];
+    if (read_body(req, body, sizeof(body)) != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
+    bool en = true;
+    json_bool(body, "enable", &en);
+    esp_err_t e = net_mgr_sta_enable(en);
+    return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"fail\"}");
 }
 
 static esp_err_t api_wifi_ap(httpd_req_t *req) {
@@ -369,38 +479,80 @@ static esp_err_t api_pin_change(httpd_req_t *req) {
     json_str(body, "old", oldp, sizeof(oldp));
     json_str(body, "pin", pin, sizeof(pin));
     esp_err_t e = fp_lab_change_pin(oldp, pin);
+    if (e == ESP_OK) fp_lab_custom_set(true);
     if (e == ESP_ERR_INVALID_ARG) return send_json(req, "{\"ok\":false,\"error\":\"policy or wrong PIN\"}");
     return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"fail\"}");
 }
 
+
+static void json_esc(const char *in, char *out, size_t n) {
+    size_t j = 0;
+    if (!out || n == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    for (; *in && j + 2 < n; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '\\' || c == '"') {
+            if (j + 3 >= n) break;
+            out[j++] = '\\';
+            out[j++] = (char)c;
+        } else if (c < 0x20) {
+            continue;
+        } else {
+            out[j++] = (char)c;
+        }
+        out[j] = 0;
+    }
+}
+
 static esp_err_t api_otp_list(httpd_req_t *req) {
     if (!require_auth(req)) return ESP_OK;
-    const size_t cap = 4096;
+    const size_t cap = 8192;
     char *buf = malloc(cap);
     if (!buf) return send_json(req, "{\"ok\":false}");
     size_t off = 0;
     bool first = true;
     int64_t now = totp_time_unix();
-    off += snprintf(buf + off, cap - off, "{\"ok\":true,\"max\":%d,\"accounts\":[", TOTP_MAX_ACCOUNTS);
+    off += snprintf(buf + off, cap - off,
+                    "{\"ok\":true,\"max\":%d,\"type_enter\":%s,\"accounts\":[",
+                    TOTP_MAX_ACCOUNTS, otp_kbd_enter_enabled() ? "true" : "false");
     for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) {
         totp_account_t a;
+        totp_label_t lbl;
         if (!totp_store_get(i, &a)) continue;
-        char piece[256];
+        memset(&lbl, 0, sizeof(lbl));
+        (void)totp_store_get_label(i, &lbl);
+        char heading[96], esc_name[200], esc_iss[80], esc_acc[96];
+        totp_format_heading(&a, &lbl, heading, sizeof(heading));
+        json_esc(heading[0] ? heading : a.name, esc_name, sizeof(esc_name));
+        json_esc(lbl.issuer, esc_iss, sizeof(esc_iss));
+        json_esc(lbl.account, esc_acc, sizeof(esc_acc));
+        char piece[512];
         if (a.kind == OTP_KIND_HOTP) {
             int code = hotp_code(&a);
             snprintf(piece, sizeof(piece),
-                     "%s{\"i\":%d,\"kind\":\"HOTP\",\"name\":\"%s\",\"code\":\"%06d\",\"counter\":%llu}",
-                     first ? "" : ",", i, a.name, code, (unsigned long long)a.counter);
+                     "%s{\"i\":%d,\"kind\":\"HOTP\",\"name\":\"%s\",\"issuer\":\"%s\",\"account\":\"%s\","
+                     "\"digits\":%u,\"period\":0,\"algo\":\"SHA1\",\"code\":\"%06d\",\"counter\":%llu}",
+                     first ? "" : ",", i, esc_name, esc_iss, esc_acc,
+                     (unsigned)(lbl.digits ? lbl.digits : 6),
+                     code, (unsigned long long)a.counter);
         } else if (totp_time_is_set()) {
             int code = totp_code_now(&a, now);
             int left = totp_seconds_left(now);
             snprintf(piece, sizeof(piece),
-                     "%s{\"i\":%d,\"kind\":\"TOTP\",\"name\":\"%s\",\"code\":\"%06d\",\"left\":%d}",
-                     first ? "" : ",", i, a.name, code, left);
+                     "%s{\"i\":%d,\"kind\":\"TOTP\",\"name\":\"%s\",\"issuer\":\"%s\",\"account\":\"%s\","
+                     "\"digits\":%u,\"period\":%u,\"algo\":\"SHA1\",\"code\":\"%06d\",\"left\":%d}",
+                     first ? "" : ",", i, esc_name, esc_iss, esc_acc,
+                     (unsigned)(lbl.digits ? lbl.digits : 6),
+                     (unsigned)(lbl.period ? lbl.period : 30),
+                     code, left);
         } else {
             snprintf(piece, sizeof(piece),
-                     "%s{\"i\":%d,\"kind\":\"TOTP\",\"name\":\"%s\",\"code\":null}",
-                     first ? "" : ",", i, a.name);
+                     "%s{\"i\":%d,\"kind\":\"TOTP\",\"name\":\"%s\",\"issuer\":\"%s\",\"account\":\"%s\","
+                     "\"digits\":%u,\"period\":%u,\"algo\":\"SHA1\",\"code\":null}",
+                     first ? "" : ",", i, esc_name, esc_iss, esc_acc,
+                     (unsigned)(lbl.digits ? lbl.digits : 6),
+                     (unsigned)(lbl.period ? lbl.period : 30));
         }
         if (off + strlen(piece) + 8 >= cap) break;
         off += snprintf(buf + off, cap - off, "%s", piece);
@@ -414,19 +566,69 @@ static esp_err_t api_otp_list(httpd_req_t *req) {
 
 static esp_err_t api_otp_add(httpd_req_t *req) {
     if (!require_auth(req)) return ESP_OK;
-    char body[256];
+    char body[512];
     if (read_body(req, body, sizeof(body)) != ESP_OK)
         return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
-    char kind[8] = {0}, name[24] = {0}, secret[128] = {0};
-    long long ctr = 0;
+    char kind[8] = {0}, name[48] = {0}, secret[128] = {0};
+    char issuer[40] = {0}, account[48] = {0};
+    long long ctr = 0, digits = 6, period = 30;
     json_str(body, "kind", kind, sizeof(kind));
     json_str(body, "name", name, sizeof(name));
+    json_str(body, "issuer", issuer, sizeof(issuer));
+    json_str(body, "account", account, sizeof(account));
     json_str(body, "secret", secret, sizeof(secret));
     json_int(body, "counter", &ctr);
-    esp_err_t e;
-    if (!strcmp(kind, "hotp")) e = hotp_store_add(name, secret, (uint64_t)ctr);
-    else e = totp_store_add(name, secret);
+    json_int(body, "digits", &digits);
+    json_int(body, "period", &period);
+    otp_kind_t k = (!strcmp(kind, "hotp")) ? OTP_KIND_HOTP : OTP_KIND_TOTP;
+    if (!account[0] && name[0]) strncpy(account, name, sizeof(account) - 1);
+    esp_err_t e = totp_store_add_ex(name, secret, issuer, account, k,
+                                    (uint8_t)(digits ? digits : 6),
+                                    (uint16_t)period, (uint64_t)ctr);
+    memset(secret, 0, sizeof(secret));
     return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"add failed\"}");
+}
+
+static esp_err_t api_otp_type(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    char body[64];
+    if (read_body(req, body, sizeof(body)) != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
+    long long i = -1;
+    json_int(body, "i", &i);
+    if (!otp_kbd_request((int)i))
+        return send_json(req, "{\"ok\":false,\"error\":\"busy or unavailable\"}");
+    return send_json(req, "{\"ok\":true}");
+}
+
+static esp_err_t api_otp_enter(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    char body[64];
+    if (read_body(req, body, sizeof(body)) != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
+    bool has = strstr(body, "\"on\"") != NULL;
+    bool on = strstr(body, "\"on\":true") || strstr(body, "\"on\":1");
+    if (!has)
+        return send_json(req, otp_kbd_enter_enabled() ? "{\"ok\":true,\"on\":true}" : "{\"ok\":true,\"on\":false}");
+    if (otp_kbd_set_enter(on) != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"nvs\"}");
+    return send_json(req, on ? "{\"ok\":true,\"on\":true}" : "{\"ok\":true,\"on\":false}");
+}
+
+static esp_err_t api_otp_label(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    char body[192];
+    if (read_body(req, body, sizeof(body)) != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
+    long long i = -1;
+    char issuer[40] = {0}, account[48] = {0};
+    json_int(body, "i", &i);
+    json_str(body, "issuer", issuer, sizeof(issuer));
+    json_str(body, "account", account, sizeof(account));
+    esp_err_t e = totp_store_set_label((int)i, issuer, account);
+    if (e != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"label\"}");
+    return send_json(req, "{\"ok\":true}");
 }
 
 static esp_err_t api_otp_del(httpd_req_t *req) {
@@ -467,6 +669,8 @@ static void register_routes(httpd_handle_t srv) {
 } while (0)
     ROUTE("/", HTTP_GET, root_get);
     ROUTE("/jsQR.min.js", HTTP_GET, jsqr_get);
+    ROUTE("/zxing-reader.js", HTTP_GET, zxing_js_get);
+    ROUTE("/zxing_reader.wasm", HTTP_GET, zxing_wasm_get);
     ROUTE("/api/login", HTTP_POST, api_login);
     ROUTE("/api/logout", HTTP_POST, api_logout);
     ROUTE("/api/status", HTTP_GET, api_status);
@@ -476,6 +680,7 @@ static void register_routes(httpd_handle_t srv) {
     ROUTE("/api/wifi/disconnect", HTTP_POST, api_wifi_disconnect);
     ROUTE("/api/wifi/forget", HTTP_POST, api_wifi_forget);
     ROUTE("/api/wifi/ap", HTTP_POST, api_wifi_ap);
+    ROUTE("/api/wifi/sta", HTTP_POST, api_wifi_sta);
     ROUTE("/api/ble/enable", HTTP_POST, api_ble_enable);
     ROUTE("/api/ble/advertise", HTTP_POST, api_ble_adv);
     ROUTE("/api/ble/name", HTTP_POST, api_ble_name);
@@ -488,15 +693,17 @@ static void register_routes(httpd_handle_t srv) {
     ROUTE("/api/otp/del", HTTP_POST, api_otp_del);
     ROUTE("/api/otp/clear", HTTP_POST, api_otp_clear);
     ROUTE("/api/otp/hotp_next", HTTP_POST, api_otp_hotp_next);
+    ROUTE("/api/otp/type", HTTP_POST, api_otp_type);
+    ROUTE("/api/otp/enter", HTTP_POST, api_otp_enter);
+    ROUTE("/api/otp/label", HTTP_POST, api_otp_label);
 #undef ROUTE
 }
 
 esp_err_t web_admin_start(void) {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 32;
     cfg.stack_size = 8192;
-    cfg.lru_purge_enable = true;
+    apply_httpd_tuning(&cfg);
 
     esp_err_t e = httpd_start(&s_srv, &cfg);
     if (e != ESP_OK) {
@@ -508,9 +715,8 @@ esp_err_t web_admin_start(void) {
 
     /* HTTPS for browser camera (Firefox/Chrome need secure context) */
     httpd_ssl_config_t ssl = HTTPD_SSL_CONFIG_DEFAULT();
-    ssl.httpd.max_uri_handlers = 32;
     ssl.httpd.stack_size = 10240;
-    ssl.httpd.lru_purge_enable = true;
+    apply_httpd_tuning(&ssl.httpd);
     /* EMBED_TXTFILES adds a trailing NUL; mbedtls PEM parse requires it in len. */
     ssl.servercert = servercert_pem_start;
     ssl.servercert_len = (size_t)(servercert_pem_end - servercert_pem_start);

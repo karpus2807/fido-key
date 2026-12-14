@@ -30,3 +30,12 @@ __pycache__/
 vendor/**/build/
 vendor/**/sdkconfig
 vendor/**/managed_components/
+
+# Contains embedded TLS private key; keep local only
+backup/display-before-lvgl-source.tgz
+
+# Session/progress notes may contain device secrets; keep local only
+progress/
+
+# Logs
+*.log

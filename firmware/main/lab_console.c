@@ -8,7 +8,10 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "battery.h"
 #include "ds3231.h"
+#include "fido_crypto.h"
+#include "i2c_bus.h"
 #include "totp.h"
 
 static const char *TAG = "lab_console";
@@ -20,7 +23,9 @@ static void help(void) {
     printf("  help\n");
     printf("  time / time set <unix>   (also saves DS3231 CMOS)\n");
     printf("  rtc                      read CMOS unix\n");
+    printf("  i2cscan                  read-only scan of I2C0 (21/47) and I2C1 (8/9), wakes ATECC608B 0x60 first\n");
     printf("  totp list | totp add <name> <BASE32>\n");
+    printf("  lbl | lbl set <i> <issuer> <account>\n");
     printf("  totp del <i> | totp clear | totp code [i]\n");
     printf("  hotp add <name> <BASE32> [counter]\n");
     printf("  hotp next <i>            advance HOTP counter\n");
@@ -39,6 +44,12 @@ static void handle_line(char *line) {
                (int)totp_time_is_set(), ds3231_ready() ? "yes" : "no");
         return;
     }
+    if (!strcmp(line, "i2cscan")) {
+        int n0 = i2c_bus_scan(i2c_bus0_get(), "I2C0 SDA21/SCL47");
+        int n1 = i2c_bus_scan(i2c_bus1_get(), "I2C1 SDA8/SCL9");
+        printf("I2C0: %d device(s), I2C1: %d device(s)\n", n0, n1);
+        return;
+    }
     if (!strcmp(line, "rtc")) {
         printf("status=%s\n", ds3231_cell_status());
         if (!ds3231_ready()) return;
@@ -49,8 +60,31 @@ static void handle_line(char *line) {
         return;
     }
     if (!strncmp(line, "time set ", 9)) {
+        if (!fc_is_unlocked()) { printf("locked: unlock the key first\n"); return; }
         esp_err_t e = totp_time_set_unix(atoll(line + 9));
         printf("%s\n", e == ESP_OK ? "OK (ESP+CMOS)" : "FAIL");
+        return;
+    }
+    if (!strcmp(line, "lbl") || !strcmp(line, "lbl dump")) {
+        totp_store_log_labels();
+        printf("label lengths logged (no secrets)\n");
+        return;
+    }
+    if (!strncmp(line, "lbl set ", 8)) {
+        char *rest = line + 8;
+        while (*rest == ' ') rest++;
+        int idx = atoi(rest);
+        char *sp = strchr(rest, ' ');
+        if (!sp) { printf("usage: lbl set <i> <issuer> <account>\n"); return; }
+        while (*sp == ' ') sp++;
+        char *issuer = sp;
+        char *acc = strrchr(issuer, ' ');
+        if (!acc || acc == issuer) { printf("usage: lbl set <i> <issuer> <account>\n"); return; }
+        *acc++ = 0;
+        while (*acc == ' ') acc++;
+        esp_err_t e = totp_store_set_label(idx, issuer, acc);
+        printf("%s\n", e == ESP_OK ? "OK" : "FAIL");
+        if (e == ESP_OK) totp_store_log_labels();
         return;
     }
     if (!strcmp(line, "totp list") || !strcmp(line, "otp list")) {
@@ -105,10 +139,12 @@ static void handle_line(char *line) {
         return;
     }
     if (!strcmp(line, "totp clear")) {
+        if (!fc_is_unlocked()) { printf("locked: unlock the key first\n"); return; }
         printf("%s\n", totp_store_clear() == ESP_OK ? "OK" : "FAIL");
         return;
     }
     if (!strncmp(line, "totp code", 9)) {
+        if (!fc_is_unlocked()) { printf("locked: unlock the key first\n"); return; }
         int64_t now = totp_time_unix();
         int only = (line[9] == ' ') ? atoi(line + 10) : -1;
         for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) {

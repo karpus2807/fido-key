@@ -6,10 +6,12 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "i2c_bus.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -19,9 +21,10 @@ static const char *TAG = "bat";
 #define BAT_CHRG_GPIO  GPIO_NUM_5
 #define BAT_STDBY_GPIO GPIO_NUM_6
 
-/* Permanent dedicated I2C — do not share OLED 21/47. */
-#define MAX_OWN_SDA    8
-#define MAX_OWN_SCL    9
+/* Dedicated I2C1 (GPIO8/9) — not the DS3231 bus on 21/47. The bus itself is owned by
+ * i2c_bus.c (shared with the ATECC608B at 0x60: no address clash with 0x36/0x32). */
+#define MAX_OWN_SDA    I2C1_SDA_GPIO
+#define MAX_OWN_SCL    I2C1_SCL_GPIO
 
 #define MAX17_ADDR_A   0x36
 #define MAX17_ADDR_B   0x32
@@ -106,7 +109,10 @@ static int vcell_to_mv(uint16_t vcell) {
 
 static esp_err_t max_read_u16(uint8_t reg, uint16_t *val) {
     uint8_t buf[2] = {0};
+    if (!s_max_bus || !s_max_dev) return ESP_ERR_INVALID_STATE;
+    if (!i2c_bus_lock(s_max_bus, 300)) return ESP_ERR_TIMEOUT;
     esp_err_t e = i2c_master_transmit_receive(s_max_dev, &reg, 1, buf, 2, 100);
+    i2c_bus_unlock(s_max_bus);
     if (e != ESP_OK) return e;
     *val = ((uint16_t)buf[0] << 8) | buf[1];
     return ESP_OK;
@@ -114,12 +120,16 @@ static esp_err_t max_read_u16(uint8_t reg, uint16_t *val) {
 
 static esp_err_t max_write_u16(uint8_t reg, uint16_t val) {
     uint8_t buf[3] = {reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xFF)};
-    return i2c_master_transmit(s_max_dev, buf, 3, 100);
+    if (!s_max_bus || !s_max_dev) return ESP_ERR_INVALID_STATE;
+    if (!i2c_bus_lock(s_max_bus, 300)) return ESP_ERR_TIMEOUT;
+    esp_err_t e = i2c_master_transmit(s_max_dev, buf, 3, 100);
+    i2c_bus_unlock(s_max_bus);
+    return e;
 }
 
+/* Quick-start is issued once in battery_init(); the poll path only reads VCELL
+ * so the FIDO loop never pays the 300 ms quick-start delay. */
 static esp_err_t max_read_vcell(uint16_t *vcell) {
-    (void)max_write_u16(MAX17_MODE, 0x4000);
-    vTaskDelay(pdMS_TO_TICKS(MAX_QS_WAIT_MS));
     return max_read_u16(MAX17_VCELL, vcell);
 }
 
@@ -129,7 +139,10 @@ static bool max17_bind_addr(i2c_master_bus_handle_t bus, uint8_t addr) {
         .device_address = addr,
         .scl_speed_hz = 100000,
     };
-    if (i2c_master_bus_add_device(bus, &dev, &s_max_dev) != ESP_OK) return false;
+    if (i2c_master_bus_add_device(bus, &dev, &s_max_dev) != ESP_OK) {
+        s_max_dev = NULL;
+        return false;
+    }
 
     uint16_t ver = 0;
     if (max_read_u16(MAX17_VER, &ver) != ESP_OK || ver == 0 || ver == 0xFFFF) {
@@ -149,6 +162,10 @@ static bool max17_bind_addr(i2c_master_bus_handle_t bus, uint8_t addr) {
     (void)max_write_u16(MAX17_COMMAND, 0x5400);
     vTaskDelay(pdMS_TO_TICKS(200));
 
+    /* One quick-start at init (with its settle delay) instead of on every poll. */
+    (void)max_write_u16(MAX17_MODE, 0x4000);
+    vTaskDelay(pdMS_TO_TICKS(MAX_QS_WAIT_MS));
+
     uint16_t raw_v = 0, raw_soc = 0;
     (void)max_read_vcell(&raw_v);
     (void)max_read_u16(MAX17_SOC, &raw_soc);
@@ -158,29 +175,19 @@ static bool max17_bind_addr(i2c_master_bus_handle_t bus, uint8_t addr) {
     return true;
 }
 
-static bool max17_probe(void) {
-    gpio_reset_pin((gpio_num_t)MAX_OWN_SDA);
-    gpio_reset_pin((gpio_num_t)MAX_OWN_SCL);
+i2c_master_bus_handle_t battery_i2c_bus(void) { return i2c_bus1_get(); }
 
-    i2c_master_bus_config_t bcfg = {
-        .i2c_port = I2C_NUM_1,
-        .sda_io_num = MAX_OWN_SDA,
-        .scl_io_num = MAX_OWN_SCL,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-    if (i2c_new_master_bus(&bcfg, &s_max_bus) != ESP_OK) {
-        s_max_bus = NULL;
-        return false;
-    }
+static bool max17_probe(void) {
+    /* The bus stays alive afterwards even without a fuel gauge: the ATECC608B and the
+     * i2cscan command use it too. */
+    s_max_bus = i2c_bus1_get();
+    if (!s_max_bus) return false;
+    (void)i2c_bus_scan(s_max_bus, "I2C1 SDA8/SCL9");
 
     if (max17_bind_addr(s_max_bus, MAX17_ADDR_A)) return true;
     if (max17_bind_addr(s_max_bus, MAX17_ADDR_B)) return true;
 
-    i2c_del_master_bus(s_max_bus);
-    s_max_bus = NULL;
-    s_max_dev = NULL;
+    s_max_dev = NULL; /* MAX17043 absent: bus kept, ADC fallback */
     return false;
 }
 
@@ -311,6 +318,20 @@ static void poll_adc(void) {
 void battery_poll(void) {
     if (!s_ready) return;
     poll_charge_pins();
+    /* After falling back to the ADC, re-probe the gauge now and then (a cheap
+     * version-register read, no scan, at most once per 10 s). */
+    if (!s_use_max && s_max_dev) {
+        static int64_t last_reprobe_us;
+        int64_t t = esp_timer_get_time();
+        if (t - last_reprobe_us >= 10000000LL) {
+            last_reprobe_us = t;
+            uint16_t ver = 0;
+            if (max_read_u16(MAX17_VER, &ver) == ESP_OK && ver != 0 && ver != 0xFFFF) {
+                s_use_max = true;
+                ESP_LOGI(TAG, "MAX1704x responding again; leaving ADC fallback");
+            }
+        }
+    }
     if (s_use_max) poll_max17();
     else poll_adc();
 
@@ -338,3 +359,4 @@ const char *battery_state_str(bat_state_t s) {
     default: return "--";
     }
 }
+

@@ -173,11 +173,12 @@ static void make_credential(const cb_value *map,bool touch_confirmed,uint8_t *ou
         }
     }
     uint8_t rp_hash[32];if(!fc_sha256(rpname,rp_n,rp_hash)){error(out,olen,OTHER);return;}
+    /* Spec: an excludeList match is reported only after user presence, so the
+     * touch check comes first (the transport waits for touch on UP_REQUIRED). */
+    if (!touch_confirmed) {error(out,olen,UP_REQUIRED);return;}
     if(integer_key(map,5,&temp) && excluded(&temp,rp_hash)){
         error(out,olen,CREDENTIAL_EXCLUDED);return;
     }
-    /* The host does not get to assert physical user presence. */
-    if (!touch_confirmed) {error(out,olen,UP_REQUIRED);return;}
     uint8_t id[FIDO_ID_LEN],x[32],y[32];uint32_t cnt;
     if(!fc_credential_new_protected(rp_hash,cred_protect,id) || !fc_public_key(rp_hash,id,x,y) || !fc_counter_read(&cnt)){
         error(out,olen,OTHER);return;
@@ -271,7 +272,7 @@ static void get_assertion(const cb_value *map,bool touch_confirmed,uint8_t *out,
     cb_int(&w,3);cb_bstr(&w,sig,sig_n);
     if(!w.ok)error(out,olen,OTHER);else *olen=w.n+1;
 }
-void fido_execute(const uint8_t *in,size_t in_len,bool touch_confirmed,
+static void fido_execute_nolock(const uint8_t *in,size_t in_len,bool touch_confirmed,
                   uint8_t out[FIDO_CBOR_LIMIT],size_t *olen){
     if(!out||!olen)return;
     error(out,olen,INVALID_COMMAND);
@@ -283,4 +284,11 @@ void fido_execute(const uint8_t *in,size_t in_len,bool touch_confirmed,
     if(in[0]==1)make_credential(&request,touch_confirmed,out,olen);
     else if(in[0]==2)get_assertion(&request,touch_confirmed,out,olen);
     else fp_execute(&request,out,olen);
+}
+
+void fido_execute(const uint8_t *in,size_t in_len,bool touch_confirmed,
+                  uint8_t out[FIDO_CBOR_LIMIT],size_t *olen){
+    fc_state_lock();
+    fido_execute_nolock(in,in_len,touch_confirmed,out,olen);
+    fc_state_unlock();
 }
