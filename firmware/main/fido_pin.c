@@ -322,6 +322,33 @@ static esp_err_t fp_lab_change_pin_nolock(const char *old_pin,const char *new_pi
     return ESP_OK;
 }
 
+static esp_err_t fp_lab_unlock_nolock(const char *pin){
+    if(!fc_is_configured())return ESP_ERR_INVALID_STATE;
+    if(fc_is_unlocked())return ESP_OK;
+    uint8_t tries=fc_pin_retries();
+    if(tries==0)return ESP_ERR_NOT_ALLOWED;                     /* permanently blocked */
+    if(failed_since_power_on>=3)return ESP_ERR_NOT_FINISHED;    /* power-cycle required */
+    uint8_t h[16]={0};
+    if(!lab_pin_hash16(pin,h))return ESP_ERR_INVALID_ARG;      /* cannot be the PIN: no charge */
+    /* Charge the attempt in NVS BEFORE comparing (power-cut safe), like CTAP. */
+    tries--;
+    if(!fc_pin_set_retries(tries)){
+        mbedtls_platform_zeroize(h,sizeof(h));
+        failed_since_power_on++;
+        return ESP_FAIL;
+    }
+    bool ok=fc_unlock_hash(h);
+    mbedtls_platform_zeroize(h,sizeof(h));
+    if(!ok){
+        failed_since_power_on++;
+        reset_pin_token();
+        return tries==0 ? ESP_ERR_NOT_ALLOWED : ESP_ERR_INVALID_RESPONSE;
+    }
+    failed_since_power_on=0;
+    if(!fc_pin_set_retries(8)){fc_lock();return ESP_FAIL;}
+    return ESP_OK;
+}
+
 static bool fp_lab_pin_matches_nolock(const char *pin){
     if(!fc_is_configured())return false;
     uint8_t h[16]={0};
@@ -367,6 +394,18 @@ esp_err_t fp_lab_change_pin(const char *old_pin,const char *new_pin){
     esp_err_t r=fp_lab_change_pin_nolock(old_pin,new_pin);
     fc_state_unlock();
     return r;
+}
+esp_err_t fp_lab_unlock(const char *pin){
+    fc_state_lock();
+    esp_err_t r=fp_lab_unlock_nolock(pin);
+    fc_state_unlock();
+    return r;
+}
+void fp_lab_lock(void){
+    fc_state_lock();
+    reset_pin_token();
+    fc_lock();
+    fc_state_unlock();
 }
 bool fp_lab_pin_matches(const char *pin){
     fc_state_lock();

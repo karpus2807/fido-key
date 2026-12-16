@@ -18,6 +18,10 @@ typedef struct {
     uint32_t started_ms;
     uint32_t last_keepalive_ms;
     bool waiting_for_touch;
+    /* makeCredential/getAssertion received while the key is locked: held
+     * (KEEPALIVE UP_NEEDED) until the PIN is entered on the display. */
+    bool waiting_for_unlock;
+    uint32_t unlock_started_ms;
     uint16_t expected;
     uint16_t received;
     uint8_t next_seq;
@@ -30,8 +34,13 @@ typedef struct {
 } ctaphid_t;
 
 void ctaphid_init(ctaphid_t *h, ctaphid_emit_t emit, ctaphid_random_t rnd, void *ctx);
+/* True while a CTAPHID transport (USB or BLE HID) has a request in flight (used by BLE to answer
+ * BUSY so only one CTAP request runs at a time across transports). */
+bool ctaphid_transport_busy(void);
 void ctaphid_receive(ctaphid_t *h, const uint8_t packet[CTAPHID_FRAME_SIZE], uint32_t ms);
 void ctaphid_tick(ctaphid_t *h, uint32_t ms);
+/* How long a request waits for the boot unlock on the display. */
+#define CTAPHID_UNLOCK_WAIT_MS 120000u
 
 /* Fresh button press after request; never pre-authorizes operations. */
 void ctaphid_touch(ctaphid_t *h, uint32_t ms);

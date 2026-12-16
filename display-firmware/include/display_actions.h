@@ -31,6 +31,8 @@ bool displayDeleteTotp(int index);
 bool displayTypeOtp(int index);
 bool displaySetTypeEnter(bool enabled);
 bool displayChangePin(const String &oldPin, const String &newPin);
+bool displayUnlock(const char *pin);
+bool displayLockKey();
 bool displaySetPin(const String &newPin);
 bool displaySetDspWifi(bool enabled);
 bool displaySetDspBle(bool enabled);

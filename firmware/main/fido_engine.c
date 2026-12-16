@@ -18,6 +18,7 @@
 #define PIN_REQUIRED 0x36
 #define PIN_AUTH_INVALID 0x33
 #define UP_REQUIRED 0x3b
+#define OPERATION_DENIED 0x27
 #define OTHER 0x7f
 static const uint8_t aaguid[16]={0}; /* NO FIDO certification / attestation */
 static bool integer_key(const cb_value *m,int k,cb_value *out){return cb_map_int(m,k,out);}
@@ -31,7 +32,10 @@ static bool valid_rp(const uint8_t *s,size_t n){
     for(size_t i=0;i<n;i++)if(s[i]==0 || s[i]>=128 || s[i]=='/' || s[i]==' ' || s[i]=='\\')return false;
     return true;
 }
-static bool options(const cb_value *map,int key,bool creation,uint8_t *status){
+/* uv:true is accepted: the key has built-in user verification = the PIN typed
+ * on the display at power-on (boot unlock) plus the approval tap per request. */
+static bool options(const cb_value *map,int key,bool creation,uint8_t *status,bool *uv_req){
+    *uv_req=false;
     cb_value v;if(!integer_key(map,key,&v))return true;
     if(v.type!=5){*status=INVALID_CBOR;return false;}
     cb_value flag;bool b;
@@ -41,7 +45,7 @@ static bool options(const cb_value *map,int key,bool creation,uint8_t *status){
     }
     if(cb_map_text(&v,"uv",&flag)){
         if(!cb_boolean(&flag,&b)){*status=INVALID_CBOR;return false;}
-        if(b){*status=UNSUPPORTED_OPTION;return false;}
+        *uv_req=b;
     }
     if(cb_map_text(&v,"up",&flag)){
         if(!cb_boolean(&flag,&b)){*status=INVALID_CBOR;return false;}
@@ -98,10 +102,19 @@ static void get_info(uint8_t *out,size_t *olen){
     cb_int(&w,1);cb_head(&w,4,1);cb_tstr(&w,"FIDO_2_0");
     cb_int(&w,2);cb_head(&w,4,1);cb_tstr(&w,"credProtect");
     cb_int(&w,3);cb_bstr(&w,aaguid,sizeof(aaguid));
-    cb_int(&w,4);cb_head(&w,5,3);
+    /* Options in CTAP canonical order (shorter keys first, then bytewise):
+     * rk, up, uv, alwaysUv, makeCredUvNotRqd.
+     * uv=true: built-in user verification (PIN entered on the display at power
+     * on + approval tap), so browsers send options.uv instead of asking for a
+     * PIN. clientPin is deliberately ABSENT so no platform starts a browser PIN
+     * dialog; the clientPIN command itself still works (key 6 kept) for tools
+     * that change the PIN explicitly. makeCredUvNotRqd=true, alwaysUv=false. */
+    cb_int(&w,4);cb_head(&w,5,5);
       cb_tstr(&w,"rk");cb_head(&w,7,20);
       cb_tstr(&w,"up");cb_head(&w,7,21);
-      cb_tstr(&w,"clientPin");cb_head(&w,7,fc_is_configured()?21:20);
+      cb_tstr(&w,"uv");cb_head(&w,7,21);
+      cb_tstr(&w,"alwaysUv");cb_head(&w,7,20);
+      cb_tstr(&w,"makeCredUvNotRqd");cb_head(&w,7,21);
     cb_int(&w,5);cb_int(&w,FIDO_CBOR_LIMIT);
     cb_int(&w,6);cb_head(&w,4,1);cb_int(&w,1); /* PIN/UV protocol 1 */
     cb_int(&w,7);cb_int(&w,8);
@@ -109,8 +122,9 @@ static void get_info(uint8_t *out,size_t *olen){
     cb_int(&w,9);cb_head(&w,4,1);cb_tstr(&w,"usb");
     if(!w.ok)error(out,olen,OTHER);else *olen=w.n+1;
 }
-/* PIN-token authorization is per clientDataHash and sets UV only if valid.
- * When locked, the browser has to obtain a token through clientPIN first. */
+/* A pinUvAuthParam (tool-driven clientPIN token) sets UV if valid. Otherwise
+ * the key must have been unlocked on the display; the transports already hold
+ * requests until then, so "locked" here is only a race and is denied. */
 static bool authorize(const cb_value *req,int pin_key,int protocol_key,
                       const uint8_t client_hash[32],uint8_t *status,bool *uv){
     *uv=false;
@@ -130,7 +144,7 @@ static bool authorize(const cb_value *req,int pin_key,int protocol_key,
         *uv=true;
     }
     if(!fc_is_unlocked()){
-        *status=fc_is_configured()?PIN_REQUIRED:PIN_NOT_SET;
+        *status=fc_is_configured()?OPERATION_DENIED:PIN_NOT_SET;
         return false;
     }
     return true;
@@ -147,12 +161,15 @@ static void make_credential(const cb_value *map,bool touch_confirmed,uint8_t *ou
         error(out,olen,INVALID_CBOR);return;
     }
     (void)cdh;(void)uid;
-    uint8_t status=0;
-    if(!options(map,7,true,&status)){error(out,olen,status);return;}
+    uint8_t status=0;bool uv_req=false;
+    if(!options(map,7,true,&status,&uv_req)){error(out,olen,status);return;}
     bool uv=false;
     if(!authorize(map,8,9,cdh,&status,&uv)){
         error(out,olen,status);return;
     }
+    /* Built-in UV: unlocked on the display + the approval tap (registration
+     * always needs touch_confirmed below, so UV is never set without it). */
+    if(uv_req)uv=true;
     if(!permitted_alg(&params)){error(out,olen,UNSUPPORTED_ALGORITHM);return;}
     /* credProtect request is map key 6, {"credProtect": 1|2|3}.
      * Policies are stored as authenticated data in v2 credential IDs. */
@@ -214,8 +231,8 @@ static void get_assertion(const cb_value *map,bool touch_confirmed,uint8_t *out,
     if(!integer_key(map,1,&rp)||!integer_key(map,2,&hash)){error(out,olen,MISSING_PARAMETER);return;}
     if(!cb_text(&rp,&rpname,&rp_n)||!valid_rp(rpname,rp_n)||
        !cb_bytes(&hash,&cdh,&cdh_n)||cdh_n!=32){error(out,olen,INVALID_CBOR);return;}
-    uint8_t status=0;
-    if(!options(map,5,false,&status)){error(out,olen,status);return;}
+    uint8_t status=0;bool uv_req=false;
+    if(!options(map,5,false,&status,&uv_req)){error(out,olen,status);return;}
     bool uv=false;
     if(!authorize(map,6,7,cdh,&status,&uv)){
         error(out,olen,status);return;
@@ -238,10 +255,10 @@ static void get_assertion(const cb_value *map,bool touch_confirmed,uint8_t *out,
     if(!fc_credential_policy(rp_hash,id,id_n,&cred_protect)){
         error(out,olen,NO_CREDENTIALS);return;
     }
-    /* A UV-required credential MUST NOT be usable merely because an earlier
-     * PIN operation left the seed decrypted in RAM. Require a valid
-     * per-request pinUvAuthParam (and set UV in signed authData). */
-    if(cred_protect==3 && !uv){error(out,olen,PIN_REQUIRED);return;}
+    /* A UV-required credential needs UV for this request: a pinUvAuthParam or
+     * options.uv (built-in UV, which also needs the approval tap below).
+     * Without UV it is treated as not present (CTAP credProtect level 3). */
+    if(cred_protect==3 && !uv && !uv_req){error(out,olen,NO_CREDENTIALS);return;}
     /* An up:false CTAP2 preflight returns a genuine ES256 assertion with
      * UP=0. OpenSSH/libfido2 use this to select the matching authenticator.
      * Normal WebAuthn assertions MUST have an actual fresh touch to set UP=1. */
@@ -251,6 +268,8 @@ static void get_assertion(const cb_value *map,bool touch_confirmed,uint8_t *out,
         if(!cb_boolean(&up,&requested_up)) {error(out,olen,INVALID_CBOR);return;}
     }
     if(requested_up && !touch_confirmed) {error(out,olen,UP_REQUIRED);return;}
+    /* Built-in UV only counts with a real approval tap (never for up:false). */
+    if(uv_req && requested_up && touch_confirmed)uv=true;
     uint8_t auth[37],prehash[69],digest[32],sig[80];size_t sig_n=0;uint32_t cnt=0;
     /* Silent preflight does not write NVS (untrusted hosts could exhaust flash
      * simply by probing). It signs the current counter without incrementing.

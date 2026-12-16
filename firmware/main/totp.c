@@ -1,3 +1,5 @@
+#include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "totp.h"
 
 #include <ctype.h>
@@ -14,6 +16,8 @@
 #include "mbedtls/platform_util.h"
 #include "mbedtls/md.h"
 #include "nvs.h"
+#include "nvs_flash.h"
+#include "fk_secure.h"
 
 static const char *TAG = "totp";
 static const char *NVS_NS = "totp";
@@ -23,9 +27,26 @@ static const char *NVS_KEY_PREV = "acc25";
 #define TOTP_PREV_MAX 25
 static const char *NVS_KEY_LEGACY = "acc2";
 #define TOTP_LEGACY_MAX 8
+/* Legacy (main NVS) store holds 30 slots. SUR-65: the live store is the
+ * dedicated "otpstore" NVS partition with TOTP_MAX_ACCOUNTS (70) slots. The
+ * legacy keys are left in place after the one-time migration (cleanup later). */
+#define TOTP_LEGACY30 30
+static const char *OTP_PART = "otpstore";
+static const char *OS_KEY = "acc70";
+static const char *OS_LBL = "lbl70";
+static const char *OS_MIG = "mig";   /* u8 1 = legacy data copied and verified */
+static bool s_use_os;                 /* save_all() target: otpstore (true) or legacy NVS */
+/* SUR-57: secrets blob sealed with the chip data key. "seal" marker in otpstore/totp:
+ * 0 plain acc70, 1 sealed acc70s verified (acc70 kept), 2 sealed only (acc70 erased on the
+ * boot after the copy was made). */
+static const char *OS_KEY_SEALED = "acc70s";
+static uint8_t s_otp_seal;
+static bool s_otp_seal_broken;        /* marker 2 but unreadable: block all writes */
+static int s_max_slots = TOTP_LEGACY30;
 
 static totp_account_t s_acc[TOTP_MAX_ACCOUNTS];
-static totp_label_t s_lbl[TOTP_MAX_ACCOUNTS];
+/* Labels (no secrets) live in PSRAM; secrets (s_acc) stay in internal RAM. */
+EXT_RAM_BSS_ATTR static totp_label_t s_lbl[TOTP_MAX_ACCOUNTS];
 static bool s_ready;
 static bool s_time_set;
 static uint32_t s_lbl_rev;
@@ -60,7 +81,7 @@ bool totp_store_quiesce(uint32_t ms) {
 
 uint32_t totp_store_label_rev(void) { store_lock(); uint32_t r = s_lbl_rev; store_unlock(); return r; }
 
-static char fl_ch(const char *s, size_t n, int last) {
+__attribute__((unused)) static char fl_ch(const char *s, size_t n, int last) {
     if (!s || n == 0) return '-';
     return s[last ? (n - 1) : 0];
 }
@@ -84,11 +105,8 @@ void totp_store_log_labels(void) {
         if (al) with_acc++;
         if (il > 15 || al > 15) long_lbl++;
         if (!il && al <= 15) short_only++;
-        ESP_LOGI(TAG, "lbl i=%d name=%u %c..%c iss=%u %c..%c acc=%u %c..%c",
-                 i,
-                 (unsigned)nl, fl_ch(s_acc[i].name, nl, 0), fl_ch(s_acc[i].name, nl, 1),
-                 (unsigned)il, fl_ch(s_lbl[i].issuer, il, 0), fl_ch(s_lbl[i].issuer, il, 1),
-                 (unsigned)al, fl_ch(s_lbl[i].account, al, 0), fl_ch(s_lbl[i].account, al, 1));
+        /* SUR-63: lengths only (no characters of account names). */
+        ESP_LOGI(TAG, "lbl i=%d name=%u iss=%u acc=%u", i, (unsigned)nl, (unsigned)il, (unsigned)al);
     }
     ESP_LOGI(TAG, "lbl summary used=%d issuer=%d account=%d long=%d short_only=%d",
              used, with_iss, with_acc, long_lbl, short_only);
@@ -236,24 +254,56 @@ static uint32_t hotp_raw(const uint8_t *key, size_t key_len, uint64_t counter) {
     return bin % mod;
 }
 
-static esp_err_t save_all(void) {
+static esp_err_t save_legacy(void) {
     nvs_handle_t h;
     esp_err_t e = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs open for save failed %s", esp_err_to_name(e));
         return e;
     }
-    e = nvs_set_blob(h, NVS_KEY, s_acc, sizeof(s_acc));
+    e = nvs_set_blob(h, NVS_KEY, s_acc, sizeof(totp_account_t) * TOTP_LEGACY30);
     if (e != ESP_OK) ESP_LOGE(TAG, "acc30 write failed %s", esp_err_to_name(e));
     if (e == ESP_OK) {
-        e = nvs_set_blob(h, NVS_LBL, s_lbl, sizeof(s_lbl));
-        if (e != ESP_OK) ESP_LOGE(TAG, "lbl30 write failed %s size=%u",
-                                 esp_err_to_name(e), (unsigned)sizeof(s_lbl));
+        e = nvs_set_blob(h, NVS_LBL, s_lbl, sizeof(totp_label_t) * TOTP_LEGACY30);
+        if (e != ESP_OK) ESP_LOGE(TAG, "lbl30 write failed %s", esp_err_to_name(e));
     }
     if (e == ESP_OK) e = nvs_commit(h);
     if (e != ESP_OK) ESP_LOGE(TAG, "otp store save failed %s", esp_err_to_name(e));
     nvs_close(h);
     return e;
+}
+
+static esp_err_t save_otpstore(void) {
+    nvs_handle_t h;
+    esp_err_t e = nvs_open_from_partition(OTP_PART, NVS_NS, NVS_READWRITE, &h);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "otpstore open for save failed %s", esp_err_to_name(e));
+        return e;
+    }
+    if (s_otp_seal_broken) {
+        nvs_close(h);
+        ESP_LOGE(TAG, "otpstore save refused: sealed codes unreadable (chip problem)");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_otp_seal >= 1 && fk_seal_ready()) {
+        e = fk_seal_write(h, OS_KEY_SEALED, s_acc, sizeof(s_acc));
+        if (e != ESP_OK) ESP_LOGE(TAG, "acc70s write failed %s", esp_err_to_name(e));
+    } else {
+        e = nvs_set_blob(h, OS_KEY, s_acc, sizeof(s_acc));
+        if (e != ESP_OK) ESP_LOGE(TAG, "acc70 write failed %s", esp_err_to_name(e));
+    }
+    if (e == ESP_OK) {
+        e = nvs_set_blob(h, OS_LBL, s_lbl, sizeof(s_lbl));
+        if (e != ESP_OK) ESP_LOGE(TAG, "lbl70 write failed %s", esp_err_to_name(e));
+    }
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e != ESP_OK) ESP_LOGE(TAG, "otpstore save failed %s", esp_err_to_name(e));
+    nvs_close(h);
+    return e;
+}
+
+static esp_err_t save_all(void) {
+    return s_use_os ? save_otpstore() : save_legacy();
 }
 
 static void normalize_acc(void) {
@@ -278,19 +328,19 @@ static void load_all(void) {
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
 
-    size_t sz = sizeof(s_acc);
+    size_t sz = sizeof(totp_account_t) * TOTP_LEGACY30;
     bool got_acc = (nvs_get_blob(h, NVS_KEY, s_acc, &sz) == ESP_OK);
 
     s_lbl_nvs_size = 0;
     s_lbl_nvs_err = nvs_get_blob(h, NVS_LBL, NULL, &s_lbl_nvs_size);
     if (s_lbl_nvs_err == ESP_OK || s_lbl_nvs_err == ESP_ERR_NVS_INVALID_LENGTH) {
-        sz = sizeof(s_lbl);
+        sz = sizeof(totp_label_t) * TOTP_LEGACY30;
         s_lbl_nvs_err = nvs_get_blob(h, NVS_LBL, s_lbl, &sz);
         s_lbl_loaded = (s_lbl_nvs_err == ESP_OK);
         if (s_lbl_loaded) s_lbl_nvs_size = sz;
-        if (s_lbl_loaded && sz != sizeof(s_lbl))
-            ESP_LOGW(TAG, "lbl30 blob %u bytes, struct %u",
-                     (unsigned)sz, (unsigned)sizeof(s_lbl));
+        if (s_lbl_loaded && sz != sizeof(totp_label_t) * TOTP_LEGACY30)
+            ESP_LOGW(TAG, "lbl30 blob %u bytes, expected %u",
+                     (unsigned)sz, (unsigned)(sizeof(totp_label_t) * TOTP_LEGACY30));
     }
     if (!s_lbl_loaded)
         memset(s_lbl, 0, sizeof(s_lbl));
@@ -328,7 +378,7 @@ static void load_all(void) {
 }
 
 static int find_free_slot(void) {
-    for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) {
+    for (int i = 0; i < s_max_slots && i < TOTP_MAX_ACCOUNTS; i++) {
         if (!s_acc[i].used) return i;
     }
     return -1;
@@ -398,25 +448,206 @@ static esp_err_t add_common(otp_kind_t kind, const char *name, const char *base3
     return err;
 }
 
+static int used_count(void) {
+    int n = 0;
+    for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) if (s_acc[i].used) n++;
+    return n;
+}
+
+/* Read acc70/lbl70 from otpstore into the given buffers. */
+static esp_err_t os_read(nvs_handle_t h, totp_account_t *acc, totp_label_t *lbl,
+                         size_t *acc_sz, size_t *lbl_sz) {
+    *acc_sz = sizeof(s_acc);
+    esp_err_t e = nvs_get_blob(h, OS_KEY, acc, acc_sz);
+    if (e != ESP_OK) return e;
+    *lbl_sz = sizeof(s_lbl);
+    return nvs_get_blob(h, OS_LBL, lbl, lbl_sz);
+}
+
+/* Seal attach, called with otpstore open and s_acc loaded from acc70 (if present). */
+static void otp_seal_attach(nvs_handle_t h) {
+    uint8_t st = 0;
+    (void)nvs_get_u8(h, "seal", &st);
+    totp_account_t *a = heap_caps_calloc(1, sizeof(s_acc), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!a) {
+        ESP_LOGE(TAG, "otp seal: no RAM");
+        if (st >= 2) s_otp_seal_broken = true;
+        return;
+    }
+    size_t n = 0;
+    esp_err_t e;
+    if (st >= 1) {
+        e = fk_seal_read(h, OS_KEY_SEALED, a, sizeof(s_acc), &n);
+        if (e == ESP_OK && n == sizeof(s_acc)) {
+            memcpy(s_acc, a, sizeof(s_acc));
+            normalize_acc();
+            s_otp_seal = st;
+            if (st == 1) {
+                esp_err_t x = nvs_erase_key(h, OS_KEY);
+                if (x == ESP_ERR_NVS_NOT_FOUND) x = ESP_OK;
+                if (x == ESP_OK) x = nvs_set_u8(h, "seal", 2);
+                if (x == ESP_OK) x = nvs_commit(h);
+                if (x == ESP_OK) {
+                    s_otp_seal = 2;
+                    ESP_LOGW(TAG, "otp seal: sealed copy confirmed after reboot, plain acc70 erased");
+                }
+            }
+            ESP_LOGI(TAG, "otp seal: active (marker %u), used=%d", (unsigned)s_otp_seal, used_count());
+        } else if (st == 1) {
+            (void)nvs_erase_key(h, OS_KEY_SEALED);
+            (void)nvs_set_u8(h, "seal", 0);
+            (void)nvs_commit(h);
+            ESP_LOGE(TAG, "otp seal: sealed copy unreadable (%s); plain acc70 kept, will retry", esp_err_to_name(e));
+        } else {
+            s_otp_seal_broken = true;
+            memset(s_acc, 0, sizeof(s_acc));
+            ESP_LOGE(TAG, "otp seal: sealed codes unreadable (%s): chip problem, codes unavailable, writes blocked",
+                     esp_err_to_name(e));
+        }
+        goto out;
+    }
+    if (!fk_seal_ready()) goto out;
+    e = fk_seal_write(h, OS_KEY_SEALED, s_acc, sizeof(s_acc));
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e == ESP_OK) e = fk_seal_read(h, OS_KEY_SEALED, a, sizeof(s_acc), &n);
+    if (e == ESP_OK && (n != sizeof(s_acc) || memcmp(a, s_acc, sizeof(s_acc)) != 0)) e = ESP_ERR_INVALID_CRC;
+    if (e == ESP_OK) e = nvs_set_u8(h, "seal", 1);
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e == ESP_OK) {
+        s_otp_seal = 1;
+        ESP_LOGW(TAG, "otp seal: %d accounts sealed and verified; plain acc70 kept until next boot", used_count());
+    } else {
+        ESP_LOGE(TAG, "otp seal: migration failed (%s); plain storage kept", esp_err_to_name(e));
+    }
+out:
+    mbedtls_platform_zeroize(a, sizeof(s_acc));
+    heap_caps_free(a);
+}
+
+/* SUR-65 one-time migration, legacy NVS (acc30/lbl30) -> otpstore (acc70/lbl70).
+ * Order: write both blobs + commit, read both back and compare, then set the
+ * "mig" marker + commit. A power cut before the marker simply repeats the
+ * migration from the untouched legacy keys on the next boot; after the marker
+ * otpstore is the only live store. The legacy keys are never written here. */
+static void otpstore_attach(void) {
+    s_use_os = false;
+    s_max_slots = TOTP_LEGACY30;
+    /* Stage A: nvs_stagea_init() already opened "otpstore" as an encrypted partition,
+     * so this call only finds the existing instance (it never re-inits it as plaintext). */
+    esp_err_t e = nvs_flash_init_partition(OTP_PART);
+    if (e != ESP_OK) {
+        /* Never auto-erase: stay on the legacy store (30 slots). */
+        ESP_LOGE(TAG, "otpstore init failed (%s): using legacy store, 30 slots", esp_err_to_name(e));
+        return;
+    }
+    nvs_handle_t h;
+    e = nvs_open_from_partition(OTP_PART, NVS_NS, NVS_READWRITE, &h);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "otpstore open failed (%s): using legacy store", esp_err_to_name(e));
+        return;
+    }
+    uint8_t mig = 0;
+    (void)nvs_get_u8(h, OS_MIG, &mig);
+
+    /* Internal RAM only for the secret blob read-back. Labels may sit in PSRAM. */
+    totp_account_t *rb_acc = heap_caps_calloc(1, sizeof(s_acc), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    totp_label_t *rb_lbl = heap_caps_calloc(1, sizeof(s_lbl), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rb_lbl) rb_lbl = heap_caps_calloc(1, sizeof(s_lbl), MALLOC_CAP_8BIT);
+    if (!rb_acc || !rb_lbl) {
+        ESP_LOGE(TAG, "otpstore: no RAM for read-back; using legacy store");
+        goto out;
+    }
+    size_t asz = 0, lsz = 0;
+    if (mig == 1) {
+        e = os_read(h, rb_acc, rb_lbl, &asz, &lsz);
+        if (e == ESP_ERR_NVS_NOT_FOUND) {
+            /* Sealed-only store (seal marker 2): acc70 is gone, labels still plain. */
+            uint8_t st = 0;
+            (void)nvs_get_u8(h, "seal", &st);
+            if (st >= 2) {
+                memset(rb_acc, 0, sizeof(s_acc));
+                asz = sizeof(s_acc);
+                lsz = sizeof(s_lbl);
+                e = nvs_get_blob(h, OS_LBL, rb_lbl, &lsz);
+            }
+        }
+        if (e == ESP_OK) {
+            memcpy(s_acc, rb_acc, sizeof(s_acc));
+            memset(s_lbl, 0, sizeof(s_lbl));
+            memcpy(s_lbl, rb_lbl, lsz < sizeof(s_lbl) ? lsz : sizeof(s_lbl));
+            s_lbl_loaded = true;
+            s_lbl_nvs_err = ESP_OK;
+            s_lbl_nvs_size = lsz;
+            normalize_acc();
+            s_use_os = true;
+            s_max_slots = TOTP_MAX_ACCOUNTS;
+            ESP_LOGI(TAG, "otpstore active (migrated earlier): used=%d acc=%u B lbl=%u B",
+                     used_count(), (unsigned)asz, (unsigned)lsz);
+            otp_seal_attach(h);
+        } else {
+            /* Marker set but data unreadable: do not overwrite anything. */
+            ESP_LOGE(TAG, "otpstore marked migrated but read failed (%s); legacy store used, NO writes to otpstore",
+                     esp_err_to_name(e));
+        }
+        goto out;
+    }
+
+    const int legacy_used = used_count();
+    e = nvs_set_blob(h, OS_KEY, s_acc, sizeof(s_acc));
+    if (e == ESP_OK) e = nvs_set_blob(h, OS_LBL, s_lbl, sizeof(s_lbl));
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "otpstore migration write failed (%s); legacy store kept", esp_err_to_name(e));
+        goto out;
+    }
+    e = os_read(h, rb_acc, rb_lbl, &asz, &lsz);
+    const bool same = (e == ESP_OK) && asz == sizeof(s_acc) && lsz == sizeof(s_lbl) &&
+                      memcmp(rb_acc, s_acc, sizeof(s_acc)) == 0 &&
+                      memcmp(rb_lbl, s_lbl, sizeof(s_lbl)) == 0;
+    if (!same) {
+        ESP_LOGE(TAG, "otpstore migration verify FAILED (%s); legacy store kept", esp_err_to_name(e));
+        goto out;
+    }
+    e = nvs_set_u8(h, OS_MIG, 1);
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "otpstore marker write failed (%s); legacy store kept, retry next boot", esp_err_to_name(e));
+        goto out;
+    }
+    s_use_os = true;
+    s_max_slots = TOTP_MAX_ACCOUNTS;
+    s_acc_migrated = false; /* nothing left to persist in the legacy store */
+    ESP_LOGW(TAG, "otpstore migration done: %d accounts copied+verified (acc=%u B lbl=%u B); legacy keys kept",
+             legacy_used, (unsigned)asz, (unsigned)lsz);
+    otp_seal_attach(h);
+out:
+    if (rb_acc) { mbedtls_platform_zeroize(rb_acc, sizeof(s_acc)); heap_caps_free(rb_acc); }
+    if (rb_lbl) { mbedtls_platform_zeroize(rb_lbl, sizeof(s_lbl)); heap_caps_free(rb_lbl); }
+    nvs_close(h);
+}
+
 esp_err_t totp_store_init(void) {
     store_lock();
-    load_all();
+    load_all();          /* legacy store (30 slots) into RAM */
+    otpstore_attach();   /* switch to otpstore, migrating once if needed */
     s_ready = true;
     time_t now = time(NULL);
     s_time_set = (now > 1700000000);
-    /* Only rewrite NVS after a slot-count migration. A failed lbl30 read
-     * must not be followed by save_all() of empty labels. */
-    if (s_acc_migrated) {
+    /* Legacy only: rewrite NVS after a slot-count migration. A failed lbl30
+     * read must not be followed by save_all() of empty labels. */
+    if (s_acc_migrated && !s_use_os) {
         esp_err_t e = save_all();
         ESP_LOGI(TAG, "migration persist %s", esp_err_to_name(e));
     }
     totp_store_log_labels();
-    ESP_LOGI(TAG, "OTP store ready, max=%d used=%d time_set=%d lbl_loaded=%d",
-             TOTP_MAX_ACCOUNTS, totp_store_count(), (int)s_time_set,
+    ESP_LOGI(TAG, "OTP store ready, store=%s max=%d used=%d time_set=%d lbl_loaded=%d",
+             s_use_os ? "otpstore" : "legacy", s_max_slots, used_count(), (int)s_time_set,
              (int)s_lbl_loaded);
     store_unlock();
     return ESP_OK;
 }
+
+int totp_store_max(void) { return s_max_slots; }
 
 int totp_store_count(void) {
     store_lock();
@@ -471,9 +702,15 @@ esp_err_t totp_store_del(int idx) {
 }
 
 esp_err_t totp_store_clear(void) {
+    /* Rollback copies only live during the clear (was 5.9 KB of permanent RAM). */
+    totp_account_t *old_acc = heap_caps_calloc(1, sizeof(s_acc), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    totp_label_t *old_lbl = heap_caps_calloc(1, sizeof(s_lbl), MALLOC_CAP_8BIT);
+    if (!old_acc || !old_lbl) {
+        heap_caps_free(old_acc);
+        heap_caps_free(old_lbl);
+        return ESP_ERR_NO_MEM;
+    }
     store_lock();
-    static totp_account_t old_acc[TOTP_MAX_ACCOUNTS];
-    static totp_label_t old_lbl[TOTP_MAX_ACCOUNTS];
     memcpy(old_acc, s_acc, sizeof(s_acc));
     memcpy(old_lbl, s_lbl, sizeof(s_lbl));
     memset(s_acc, 0, sizeof(s_acc));
@@ -484,9 +721,11 @@ esp_err_t totp_store_clear(void) {
         memcpy(s_acc, old_acc, sizeof(s_acc));
         memcpy(s_lbl, old_lbl, sizeof(s_lbl));
     }
-    mbedtls_platform_zeroize(old_acc, sizeof(old_acc));
-    mbedtls_platform_zeroize(old_lbl, sizeof(old_lbl));
+    mbedtls_platform_zeroize(old_acc, sizeof(s_acc));
+    mbedtls_platform_zeroize(old_lbl, sizeof(s_lbl));
     store_unlock();
+    heap_caps_free(old_acc);
+    heap_caps_free(old_lbl);
     return err;
 }
 

@@ -61,10 +61,26 @@ static void wipe_and_restart(void) {
     if (!q_net || !q_otp || !q_fc)
         ESP_LOGW(TAG, "quiesce timeout (net=%d otp=%d fido=%d); erasing anyway", q_net, q_otp, q_fc);
     vTaskDelay(pdMS_TO_TICKS(50)); /* let any small unlocked write (BLE/admin prefs) finish */
+    /* Stage A: erase the old plaintext copies FIRST, so a power cut in the middle can
+     * never let the boot-time migration copy old secrets back into the new stores. */
+    esp_err_t err;
+    static const char *const old_parts[] = { "nvs_old", "otp_old" };
+    for (size_t i = 0; i < sizeof(old_parts) / sizeof(old_parts[0]); i++) {
+        (void)nvs_flash_deinit_partition(old_parts[i]);
+        err = nvs_flash_erase_partition(old_parts[i]);
+        if (err != ESP_OK && err != ESP_ERR_NOT_FOUND)
+            ESP_LOGE(TAG, "%s erase failed (%s)", old_parts[i], esp_err_to_name(err));
+    }
     (void)nvs_flash_deinit();
-    esp_err_t err = nvs_flash_erase();
+    err = nvs_flash_erase();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "NVS erase failed (%s)", esp_err_to_name(err));
+    }
+    /* SUR-65: OTP accounts live in their own partition; a factory reset clears it too. */
+    (void)nvs_flash_deinit_partition("otpstore");
+    err = nvs_flash_erase_partition("otpstore");
+    if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE(TAG, "otpstore erase failed (%s)", esp_err_to_name(err));
     }
     mark_wipe_pending();
     if (uart_link_reboot_display() != ESP_OK) {

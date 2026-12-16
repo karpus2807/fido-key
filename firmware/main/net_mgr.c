@@ -23,13 +23,17 @@
 #include "mdns.h"
 #include "nvs.h"
 #include "totp.h"
+#include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "fk_secure.h"
+#include "mbedtls/platform_util.h"
+#include "uart_link.h"
 
 static const char *TAG = "net";
 static const char *NVS_NS = "netcfg";
 
 #define DEF_AP_SSID "Fidokey-AP"
-#define DEF_AP_PASS "CHANGE_ME_DEFAULT_PIN"
-#define LEGACY_AP_PASS "CHANGE_ME_LEGACY_AP_PASS"
+/* SoftAP default / legacy passwords come from the encrypted defaults blob (fk_secure.h). */
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
@@ -44,7 +48,7 @@ static volatile bool s_manual_hold;   /* set by forget-current; cleared by a use
 static int8_t s_tx_power = 60;
 static bool s_sntp_ok;
 static char s_ap_ssid[NET_SSID_MAX + 1] = DEF_AP_SSID;
-static char s_ap_pass[NET_PASS_MAX + 1] = DEF_AP_PASS;
+static char s_ap_pass[NET_PASS_MAX + 1];
 static net_sta_cfg_t s_sta;
 static char *s_ca;
 static size_t s_ca_len;
@@ -298,6 +302,115 @@ static bool pick_next_profile(net_sta_cfg_t *out) {
     return true;
 }
 
+/* ---- Wi-Fi secrets sealed with the chip data key (SUR-57) ----
+ * One sealed record "wsec2" = AP password + STA password + saved profiles. Marker "seal":
+ *   0 = plain keys only, 1 = sealed copy written and verified (plain kept),
+ *   2 = sealed only (plain ap_pass / sta_pass / sta_saved erased on the boot AFTER the
+ *       copy was made, i.e. after the chip-derived key proved stable across a reboot). */
+typedef struct {
+    char ap_pass[NET_PASS_MAX + 1];
+    char sta_pass[NET_PASS_MAX + 1];
+    net_sta_cfg_t saved[NET_SAVED_MAX];
+} net_secrets_t;
+#define WSEC_KEY "wsec2"
+static uint8_t s_seal_state;
+static bool s_seal_broken;   /* marker 2 but unreadable: never overwrite the sealed record */
+
+static void secrets_fill(net_secrets_t *x) {
+    memset(x, 0, sizeof(*x));
+    memcpy(x->ap_pass, s_ap_pass, sizeof(x->ap_pass));
+    memcpy(x->sta_pass, s_sta.password, sizeof(x->sta_pass));
+    memcpy(x->saved, s_saved, sizeof(x->saved));
+}
+
+static void secrets_apply(const net_secrets_t *x) {
+    memcpy(s_ap_pass, x->ap_pass, sizeof(s_ap_pass));
+    s_ap_pass[sizeof(s_ap_pass) - 1] = 0;
+    memcpy(s_sta.password, x->sta_pass, sizeof(s_sta.password));
+    s_sta.password[sizeof(s_sta.password) - 1] = 0;
+    memcpy(s_saved, x->saved, sizeof(s_saved));
+}
+
+static void net_seal_attach(void) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    uint8_t st = 0;
+    (void)nvs_get_u8(h, "seal", &st);
+    net_secrets_t *a = heap_caps_calloc(1, sizeof(*a), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    net_secrets_t *b = heap_caps_calloc(1, sizeof(*b), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!a || !b) {
+        ESP_LOGE(TAG, "wifi seal: no RAM");
+        if (st >= 2) s_seal_broken = true;
+        goto out;
+    }
+    if (st >= 1) {
+        size_t n = 0;
+        esp_err_t e = fk_seal_read(h, WSEC_KEY, a, sizeof(*a), &n);
+        if (e == ESP_OK && n == sizeof(*a)) {
+            secrets_apply(a);
+            s_seal_state = st;
+            if (st == 1) {
+                static const char *plain[] = {"ap_pass", "sta_pass", "sta_saved"};
+                esp_err_t x = ESP_OK;
+                for (int i = 0; i < 3 && x == ESP_OK; i++) {
+                    x = nvs_erase_key(h, plain[i]);
+                    if (x == ESP_ERR_NVS_NOT_FOUND) x = ESP_OK;
+                }
+                if (x == ESP_OK) x = nvs_set_u8(h, "seal", 2);
+                if (x == ESP_OK) x = nvs_commit(h);
+                if (x == ESP_OK) {
+                    s_seal_state = 2;
+                    ESP_LOGW(TAG, "wifi seal: sealed copy confirmed after reboot, plain copies erased");
+                }
+            }
+        } else if (st == 1) {
+            /* Sealed copy not verifiable: discard it and keep the plain values. */
+            (void)nvs_erase_key(h, WSEC_KEY);
+            (void)nvs_set_u8(h, "seal", 0);
+            (void)nvs_commit(h);
+            ESP_LOGE(TAG, "wifi seal: sealed copy unreadable (%s); plain copy kept, will retry", esp_err_to_name(e));
+        } else {
+            s_seal_broken = true;
+            s_ap_pass[0] = 0;
+            s_sta.password[0] = 0;
+            memset(s_saved, 0, sizeof(s_saved));
+            ESP_LOGE(TAG, "wifi seal: sealed Wi-Fi data unreadable (%s): chip problem, saved networks unavailable",
+                     esp_err_to_name(e));
+        }
+        goto out;
+    }
+    if (!fk_seal_ready()) goto out;
+    /* Migration 0 -> 1: write, read back, compare, then set the marker. */
+    secrets_fill(a);
+    size_t n = 0;
+    esp_err_t e = fk_seal_write(h, WSEC_KEY, a, sizeof(*a));
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e == ESP_OK) e = fk_seal_read(h, WSEC_KEY, b, sizeof(*b), &n);
+    if (e == ESP_OK && (n != sizeof(*a) || memcmp(a, b, sizeof(*a)) != 0)) e = ESP_ERR_INVALID_CRC;
+    if (e == ESP_OK) e = nvs_set_u8(h, "seal", 1);
+    if (e == ESP_OK) e = nvs_commit(h);
+    if (e == ESP_OK) {
+        s_seal_state = 1;
+        ESP_LOGW(TAG, "wifi seal: sealed copy written and verified; plain copy kept until next boot");
+    } else {
+        ESP_LOGE(TAG, "wifi seal: migration failed (%s); plain storage kept", esp_err_to_name(e));
+    }
+out:
+    if (a) { mbedtls_platform_zeroize(a, sizeof(*a)); heap_caps_free(a); }
+    if (b) { mbedtls_platform_zeroize(b, sizeof(*b)); heap_caps_free(b); }
+    nvs_close(h);
+}
+
+static esp_err_t save_sealed_secrets(nvs_handle_t h) {
+    net_secrets_t *a = heap_caps_calloc(1, sizeof(*a), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!a) return ESP_ERR_NO_MEM;
+    secrets_fill(a);
+    esp_err_t e = fk_seal_write(h, WSEC_KEY, a, sizeof(*a));
+    mbedtls_platform_zeroize(a, sizeof(*a));
+    heap_caps_free(a);
+    return e;
+}
+
 static void load_cfg(void) {
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
@@ -352,6 +465,7 @@ static void load_cfg(void) {
     size_t usedn = sizeof(s_saved_used);
     (void)nvs_get_blob(h, "sta_used", s_saved_used, &usedn);
     nvs_close(h);
+    net_seal_attach();
 
     s_use_seq = 0;
     for (int i = 0; i < NET_SAVED_MAX; i++) {
@@ -370,12 +484,13 @@ static esp_err_t save_cfg(void) {
     nvs_handle_t h;
     esp_err_t e = nvs_open(NVS_NS, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
+    const bool sealed = s_seal_state >= 1 && fk_seal_ready() && !s_seal_broken;
     nvs_set_str(h, "ap_ssid", s_ap_ssid);
-    nvs_set_str(h, "ap_pass", s_ap_pass);
+    if (!sealed && !s_seal_broken) nvs_set_str(h, "ap_pass", s_ap_pass);
     nvs_set_u8(h, "ap_en", s_ap_enable ? 1 : 0);
     nvs_set_u8(h, "sta_en", s_sta_enable ? 1 : 0);
     nvs_set_str(h, "sta_ssid", s_sta.ssid);
-    nvs_set_str(h, "sta_pass", s_sta.password);
+    if (!sealed && !s_seal_broken) nvs_set_str(h, "sta_pass", s_sta.password);
     nvs_set_str(h, "sta_ident", s_sta.identity);
     nvs_set_str(h, "sta_user", s_sta.username);
     nvs_set_str(h, "sta_anon", s_sta.anonymous);
@@ -389,9 +504,15 @@ static esp_err_t save_cfg(void) {
         nvs_set_blob(h, "sta_ca", s_ca, s_ca_len);
     else
         nvs_erase_key(h, "sta_ca");
-    nvs_set_blob(h, "sta_saved", s_saved, sizeof(s_saved));
+    if (sealed) {
+        e = save_sealed_secrets(h);
+        if (e != ESP_OK) ESP_LOGE(TAG, "wifi seal: sealed save failed %s", esp_err_to_name(e));
+    } else if (!s_seal_broken) {
+        nvs_set_blob(h, "sta_saved", s_saved, sizeof(s_saved));
+    }
     nvs_set_blob(h, "sta_used", s_saved_used, sizeof(s_saved_used));
-    e = nvs_commit(h);
+    esp_err_t c = nvs_commit(h);
+    if (e == ESP_OK) e = c;
     nvs_close(h);
     return e;
 }
@@ -604,6 +725,15 @@ static esp_err_t apply_mode(void) {
     return ESP_OK;
 }
 
+/* Web admin latency: the default WIFI_PS_MIN_MODEM wakes only every DTIM period,
+ * adding 100-300 ms per round trip. Keep the radio awake (STA and AP+STA). Called after
+ * every esp_wifi_start() and again on association/IP, since the driver may re-apply
+ * its power-save state on connect. */
+static void wifi_ps_none(void) {
+    esp_err_t e = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (e != ESP_OK) ESP_LOGD(TAG, "set_ps(NONE) -> %s", esp_err_to_name(e));
+}
+
 /* Start the radio, or stop it fully when both STA and SoftAP are off. */
 static esp_err_t radio_start_or_stop(void) {
     if (!s_sta_enable && !s_ap_enable) {
@@ -613,6 +743,7 @@ static esp_err_t radio_start_or_stop(void) {
     }
     esp_err_t st = esp_wifi_start();
     if (st != ESP_OK && st != ESP_ERR_WIFI_STATE && st != ESP_ERR_WIFI_NOT_STARTED) return st;
+    wifi_ps_none();
     esp_wifi_set_max_tx_power(s_tx_power);
     return ESP_OK;
 }
@@ -676,6 +807,7 @@ static void wifi_event_body(void *arg, esp_event_base_t base, int32_t id, void *
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "STA IP " IPSTR "  (also SoftAP http://192.168.4.1  mDNS http://fidokey.local)",
                  IP2STR(&ev->ip_info.ip));
+        wifi_ps_none();
         s_retry = 0;
         s_need_reconnect = false;
         s_need_autoconnect = false;
@@ -753,6 +885,7 @@ static esp_err_t do_connect_current(void) {
     if (e != ESP_OK) return e;
     e = esp_wifi_start();
     if (e != ESP_OK && e != ESP_ERR_WIFI_STATE) return e;
+    wifi_ps_none();
     (void)esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(20));
     ESP_LOGI(TAG, "STA connect SSID='%s' enterprise=%d hidden=%d",
@@ -777,7 +910,8 @@ static void do_autoconnect(void) {
     s_sta = pick;
     s_retry = 0;
     s_need_reconnect = false;
-    ESP_LOGI(TAG, "auto-connect SSID='%s' enterprise=%d", s_sta.ssid, s_sta.enterprise);
+    ESP_LOGI(TAG, "auto-connect (saved network, ssid_len=%u) enterprise=%d",
+             (unsigned)strnlen(s_sta.ssid, sizeof(s_sta.ssid)), s_sta.enterprise);
     esp_err_t e = do_connect_current();
     if (e != ESP_OK) {
         ESP_LOGW(TAG, "auto-connect start failed %s", esp_err_to_name(e));
@@ -787,9 +921,6 @@ static void do_autoconnect(void) {
             post_notice(s_sta.enterprise ? "Enterprise Wi-Fi failed" : "Wi-Fi connect failed", true);
             s_auto_cooldown = xTaskGetTickCount() + pdMS_TO_TICKS(30000);
         }
-    } else {
-        post_notice(s_sta.enterprise ? "Connecting to enterprise Wi-Fi"
-                                     : "Connecting to Wi-Fi", false);
     }
     net_unlock();
 }
@@ -828,9 +959,6 @@ static void net_job_task(void *arg) {
                     ESP_LOGE(TAG, "connect job failed %s", esp_err_to_name(e));
                     post_notice(s_sta.enterprise ? "Enterprise Wi-Fi failed"
                                                  : "Wi-Fi connect failed", true);
-                } else {
-                    post_notice(s_sta.enterprise ? "Connecting to enterprise Wi-Fi"
-                                                 : "Connecting to Wi-Fi", false);
                 }
                 break;
             case NET_JOB_DISCONNECT:
@@ -999,11 +1127,32 @@ esp_err_t net_mgr_start(void) {
             snprintf(s_ap_ssid, sizeof(s_ap_ssid), "Fidokey-%02X%02X", mac[4], mac[5]);
         }
     }
-    if (strcmp(s_ap_pass, LEGACY_AP_PASS) == 0 || !s_ap_pass[0]) {
-        strncpy(s_ap_pass, DEF_AP_PASS, sizeof(s_ap_pass) - 1);
-        s_ap_pass[sizeof(s_ap_pass) - 1] = 0;
-        save_cfg();
-        ESP_LOGW(TAG, "SoftAP password set to lab default");
+    {
+        const char *legacy = fk_default(FK_DEF_AP_LEGACY);
+        const char *legacy2 = fk_default(FK_DEF_AP_LEGACY2);
+        if (!s_ap_pass[0] || (legacy && strcmp(s_ap_pass, legacy) == 0) ||
+            (legacy2 && strcmp(s_ap_pass, legacy2) == 0)) {
+            const char *def = fk_default(FK_DEF_AP_PASS);
+            if (def) {
+                strncpy(s_ap_pass, def, sizeof(s_ap_pass) - 1);
+                s_ap_pass[sizeof(s_ap_pass) - 1] = 0;
+                ESP_LOGW(TAG, "SoftAP password set to the default");
+            } else {
+                /* Defaults locked (no chip): random password, shown on the display only. */
+                static const char alphabet[] = "abcdefghjkmnpqrstuvwxyz23456789";
+                uint8_t r[12];
+                esp_fill_random(r, sizeof(r));
+                for (int i = 0; i < 12; i++) s_ap_pass[i] = alphabet[r[i] % (sizeof(alphabet) - 1)];
+                s_ap_pass[12] = 0;
+                char m[96];
+                snprintf(m, sizeof(m), "SoftAP password: %.12s", s_ap_pass);
+                (void)uart_link_send_msg(m);
+                mbedtls_platform_zeroize(m, sizeof(m));
+                mbedtls_platform_zeroize(r, sizeof(r));
+                ESP_LOGW(TAG, "SoftAP password generated (defaults locked); shown on the display");
+            }
+            save_cfg();
+        }
     }
 
     ESP_ERROR_CHECK(esp_netif_init());

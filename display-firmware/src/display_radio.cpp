@@ -5,10 +5,15 @@
 #include <BLEServer.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_bt.h>
 
 namespace {
 constexpr uint32_t kMinSafeHeap = 40 * 1024;
 constexpr uint32_t kHeadroomHeap = 48 * 1024;
+// Bluedroid + advertising takes ~90 KB on this board (measured SUR-60: 129 KB
+// free -> 38 KB). Below this the old code crashed (abort) or starved the UI's
+// status parser, so refuse cleanly instead.
+constexpr uint32_t kBleStartHeap = 140 * 1024;
 constexpr const char *kBleName = "Fidokey-DSP";
 
 Preferences prefs;
@@ -188,6 +193,36 @@ bool heapLooksSafe(bool alreadyOn) {
   return true;
 }
 
+// main.cpp released the classic-BT memory at boot, so the controller must run
+// in BLE-only mode. Arduino's btStart() would ask for dual mode; bring the
+// controller up here first so btStart() finds it already enabled.
+bool bleControllerUp() {
+  esp_bt_controller_status_t st = esp_bt_controller_get_status();
+  if (st == ESP_BT_CONTROLLER_STATUS_ENABLED) return true;
+  if (st == ESP_BT_CONTROLLER_STATUS_IDLE) {
+    esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    cfg.mode = ESP_BT_MODE_BLE;
+    const esp_err_t rc = esp_bt_controller_init(&cfg);
+    if (rc != ESP_OK) {
+      Serial.printf("[DSP] BT controller init failed: %s\n", esp_err_to_name(rc));
+      return false;
+    }
+    const uint32_t t0 = millis();
+    while (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE &&
+           (uint32_t)(millis() - t0) < 500)
+      delay(1);
+    st = esp_bt_controller_get_status();
+  }
+  if (st == ESP_BT_CONTROLLER_STATUS_INITED) {
+    const esp_err_t rc = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    if (rc != ESP_OK) {
+      Serial.printf("[DSP] BT controller enable failed: %s\n", esp_err_to_name(rc));
+      return false;
+    }
+  }
+  return esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED;
+}
+
 void stopBleStack() {
   if (bleStarted) {
     BLEAdvertising *advertising = BLEDevice::getAdvertising();
@@ -214,7 +249,17 @@ bool startBleStack() {
     setError("Low heap — display Bluetooth not started");
     return false;
   }
+  if (!bleStarted && ESP.getFreeHeap() < kBleStartHeap) {
+    setError("Display BT needs more RAM; use S3 Bluetooth");
+    radio.lowHeap = true;
+    logHeap("dsp-ble-refused");
+    return false;
+  }
   if (!bleStarted) {
+    if (!bleControllerUp()) {
+      setError("Display Bluetooth controller failed");
+      return false;
+    }
     // Arduino 1.0.6 BLEDevice::init returns void.
     BLEDevice::init(kBleName);
     bleStarted = true;
@@ -446,7 +491,7 @@ bool displayRadioConnectWifi(const String &ssid, const String &password) {
   radio.wifiConnected = false;
   radio.status = "Connecting...";
   // SSID is logged, the password is never printed.
-  Serial.printf("[DSP] Connecting to SSID '%s'\n", ssid.c_str());
+  Serial.printf("[DSP] Connecting to saved network (ssid_len=%u)\n", static_cast<unsigned>(ssid.length()));
   WiFi.disconnect(false);
   WiFi.begin(ssid.c_str(), password.c_str());
   return true;

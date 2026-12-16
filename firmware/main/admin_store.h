@@ -7,12 +7,11 @@
 extern "C" {
 #endif
 
-#define ADMIN_USER_DEFAULT "admin"
-#define ADMIN_PASS_DEFAULT "CHANGE_ME_ADMIN_PASS"
+/* Default user/password come from the encrypted defaults blob (fk_secure.h). */
 
 esp_err_t admin_store_init(void);
 
-/* Username is always "admin". */
+/* User name = the default from the defaults blob (not checked while it is locked). */
 bool admin_check_login(const char *user, const char *pass);
 bool admin_is_default_password(void);
 esp_err_t admin_change_password(const char *old_pass, const char *new_pass);

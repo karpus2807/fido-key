@@ -12,7 +12,7 @@
 
 namespace {
 constexpr uart_port_t kControllerUart = UART_NUM_1;
-constexpr int kUartBufferSize = 8192;      // RX ring buffer
+constexpr int kUartBufferSize = 4096;      // RX ring buffer (fkrx drains it every <=20 ms; was 8 KB)
 constexpr int kUartTxBufferSize = 2048;    // TX ring: uart_write_bytes() returns once queued
 constexpr int kUartEventQueue = 16;
 // Never wait unbounded on the state mutex (only this task and short callers use it).
@@ -83,7 +83,10 @@ String digitsOnly(JsonVariantConst v, size_t maxLen) {
 // goes back to "unknown/offline", TOTP codes and approval prompts disappear.
 void markLinkLost(const char *why) {
   const bool keepReset = state.resetComplete;
-  state = FidokeyState();
+  // Reset in place: assigning a fresh FidokeyState would put a ~6 KB
+  // temporary on the caller's stack (fkrx / fkloop).
+  state.~FidokeyState();
+  new (&state) FidokeyState();
   state.resetComplete = keepReset;
   state.connection = why;
   state.scanning = true;
@@ -160,6 +163,23 @@ bool applyCountdownFrame(const char *line) {
     if (state.resetCountdown != static_cast<int>(n)) s_statusRev++;
     state.resetCountdown = static_cast<int>(n);
     state.lastCdMs = millis();
+    xSemaphoreGive(stateMutex);
+  }
+  return true;
+}
+
+bool applyOtaFrame(const char *line) {
+  // S3 firmware update progress: "OTA n" (0..100 percent, 101 restarting, -1 failed).
+  if (!line || line[0] != 'O' || line[1] != 'T' || line[2] != 'A' || line[3] != ' ') return false;
+  char *end = nullptr;
+  const long n = strtol(line + 4, &end, 10);
+  if (end == line + 4 || *end != '\0' || n < -1 || n > 101) return false;
+  if (stateMutex && xSemaphoreTake(stateMutex, kMutexWait) == pdTRUE) {
+    state.otaState = n < 0 ? -2 : static_cast<int>(n);
+    const uint32_t t = millis();
+    state.otaMs = t ? t : 1;
+    state.otaSeq++;
+    s_statusRev++;
     xSemaphoreGive(stateMutex);
   }
   return true;
@@ -269,6 +289,7 @@ void noteDiscard() {
 }  // namespace
 
 void rxTaskMain(void *arg);
+TaskHandle_t g_fkrxTask = nullptr;
 extern volatile bool s_rxTaskRunning;
 
 bool FidokeyLink::begin() {
@@ -302,7 +323,9 @@ bool FidokeyLink::begin() {
   // Dedicated reader above the UI task (prio 1) on the same core.
   // handleJson has an ~11.6 KB stack frame (std::array<FidokeyAccount,30> prior
   // + FidokeyState temporaries), so 10 KiB overflowed. 18 KiB leaves margin.
-  if (xTaskCreatePinnedToCore(rxTaskMain, "fkrx", 18432, this, 2, nullptr, 1) == pdPASS)
+  // 12 KiB: measured peak use ~4.2 KiB with a full 22-account frame (SUR-56).
+  // 8 KiB (SUR-60): ~1.9x the measured peak; headroom is logged every 10 s.
+  if (xTaskCreatePinnedToCore(rxTaskMain, "fkrx", 8192, this, 2, &g_fkrxTask, 1) == pdPASS)
     s_rxTaskRunning = true;
   else
     Serial.println("[LINK] RX task create failed; polling from loop()");
@@ -366,6 +389,7 @@ void FidokeyLink::pumpRx(size_t maxBytes, int maxFrames, uint32_t waitTicks) {
           case 'R': ok = applyResetFrame(line); break;
           case 'M': ok = applyMsgFrame(line); break;
           case 'C': ok = applyCountdownFrame(line); break;
+          case 'O': ok = applyOtaFrame(line); break;
           default: ok = handleJson(line); break;
         }
         if (ok) linkStats.framesOk++;
@@ -449,7 +473,15 @@ bool FidokeyLink::reject() {
 }
 
 bool FidokeyLink::sendCommand(const char *command) {
-  FidokeyState current = snapshot();
+  // Only three fields are needed; copying the whole FidokeyState here put
+  // ~6 KB on the UI task stack inside an LVGL event callback.
+  struct { bool connected = false, pending = false; uint32_t nonce = 0; } current;
+  if (stateMutex && xSemaphoreTake(stateMutex, kMutexWait) == pdTRUE) {
+    current.connected = state.connected;
+    current.pending = state.pending;
+    current.nonce = state.nonce;
+    xSemaphoreGive(stateMutex);
+  }
   /* Nonce is a raw uint32 from the S3 (esp_random). Do not use String::toInt()
    * or atol: those are signed 32-bit on the ESP32 and overflow for values
    * above 2147483647, so about half of approvals would be sent with a
@@ -479,7 +511,7 @@ bool FidokeyLink::handleJson(const char *json) {
         "pin_set", "pin_custom", "notice", "notice_err", "notice_id", "rtc", "rtc_ok",
         "sntp", "nfc", "otp_count", "pin_retries", "type_enter", "atecc", "time", "bat",
         "net", "networks", "saved_wifi", "ble_devices", "ble_bonds", "ble_peers",
-        "ble_pair", "request", "accounts"};
+        "ble_pair", "request", "accounts", "locked", "unlock_wait"};
     for (const char *key : kKeys) filter[key] = true;
   }
   const size_t jsonLen = strlen(json);
@@ -542,6 +574,8 @@ bool FidokeyLink::handleJson(const char *json) {
   next.bleCount = intIn(document["ble_count"], 0, 8, 0);
   next.pinSet = boolOf(document["pin_set"], false);
   next.pinCustom = boolOf(document["pin_custom"], false);
+  next.locked = boolOf(document["locked"], false);
+  next.unlockWait = boolOf(document["unlock_wait"], false);
   next.notice = boundedStr(document["notice"], kNoticeMax);
   next.noticeErr = boolOf(document["notice_err"], false);
   {
@@ -725,19 +759,39 @@ bool FidokeyLink::handleJson(const char *json) {
   }
 
   if (document["accounts"].is<JsonArray>()) {
-    // ~2.9 KB: keep it off the fkrx stack. Only the RX task parses frames
-    // (loop() polls RX only when the RX task failed to start), so no sharing.
-    static std::array<FidokeyAccount, 30> prior;
-    prior = next.accounts;
-    next.accounts = {};
-    int accountIndex = 0;
+    // Only the last known codes are needed to carry over (frames that omit
+    // "otp"): a compact cache instead of a third full account array.
+    // Only the RX task parses frames, so no sharing.
+    struct PriorCode { int16_t idx; bool hotp; FixedStr<12> otp; int64_t expire; };
+    static PriorCode prior[kFidokeyMaxAccounts];
+    static int priorCount;
+    priorCount = 0;
+    for (const auto &old : next.accounts) {
+      if (old.idx < 0 || old.otp.isEmpty() || priorCount >= kFidokeyMaxAccounts) continue;
+      PriorCode &pc = prior[priorCount++];
+      pc.idx = old.idx;
+      pc.hotp = old.kind == "hotp";
+      pc.otp = old.otp.c_str();
+      pc.expire = old.otpExpireUnix;
+    }
+    // SUR-65 paging: a frame with "acc_off" carries one page of a longer list.
+    // Offset 0 (or no "acc_off", the old single-frame format) starts a new
+    // list; later pages are written after it without clearing.
+    const bool paged = document["acc_off"].is<int>();
+    const int pageOff = paged ? intIn(document["acc_off"], 0, kFidokeyMaxAccounts, 0) : 0;
+    const int pageTot = paged ? intIn(document["acc_tot"], 0, kFidokeyMaxAccounts, 0) : 0;
+    if (pageOff == 0) {
+      for (auto &slot : next.accounts) slot = FidokeyAccount();
+    }
+    int accountIndex = pageOff;
     for (JsonVariantConst item : document["accounts"].as<JsonArrayConst>()) {
       if (accountIndex >= static_cast<int>(next.accounts.size())) break;
       if (!item.is<JsonObjectConst>()) continue;
       FidokeyAccount &acc = next.accounts[accountIndex];
-      acc.name = boundedStr(item["name"], 47);
       acc.issuer = boundedStr(item["iss"], 39);
       acc.account = boundedStr(item["acc"], 47);
+      if (acc.issuer.isEmpty() && acc.account.isEmpty())
+        acc.account = boundedStr(item["name"], 47);
       const String kind = boundedStr(item["kind"], 8);
       acc.kind = kind == "hotp" ? "hotp" : "totp";
       const String algo = boundedStr(item["alg"], 8);
@@ -757,15 +811,20 @@ bool FidokeyLink::handleJson(const char *json) {
         acc.otp = "";
         acc.otpExpireUnix = 0;
       } else {
-        for (const auto &oldAcc : prior) {
-          if (oldAcc.idx == acc.idx && oldAcc.kind == acc.kind && !oldAcc.otp.isEmpty()) {
-            acc.otp = oldAcc.otp;
-            acc.otpExpireUnix = oldAcc.otpExpireUnix;
+        for (int p = 0; p < priorCount; ++p) {
+          if (prior[p].idx == acc.idx && prior[p].hotp == hotp) {
+            acc.otp = prior[p].otp.c_str();
+            acc.otpExpireUnix = prior[p].expire;
             break;
           }
         }
       }
       accountIndex++;
+    }
+    if (paged && pageTot > 0) {
+      // Drop rows past the reported total (an account was deleted).
+      for (int k = pageTot; k < static_cast<int>(next.accounts.size()); ++k)
+        next.accounts[k] = FidokeyAccount();
     }
     if (accountIndex > next.otpCount) next.otpCount = accountIndex;
   }
@@ -994,6 +1053,54 @@ bool FidokeyLink::setPin(const String &newPin) {
   JsonDocument document;
   document["cmd"] = "pin_set";
   document["new"] = newPin;
+  return writeCommand(document);
+}
+
+bool FidokeyLink::unlock(const char *pin) {
+  const size_t n = pin ? strnlen(pin, 64) : 0;
+  if (!connected() || n == 0 || n > 63) {
+    Serial.println("[LINK] unlock rejected (length)");
+    return false;
+  }
+  if (!uartReady) return false;
+  // Manual JSON: 23 bytes of framing + up to 63*6 escaped bytes.
+  char frame[24 + 63 * 6 + 4];
+  size_t o = 0;
+  static const char kHead[] = "{\"cmd\":\"unlock\",\"pin\":\"";
+  memcpy(frame, kHead, sizeof(kHead) - 1);
+  o = sizeof(kHead) - 1;
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char c = static_cast<unsigned char>(pin[i]);
+    if (c == '"' || c == '\\') {
+      frame[o++] = '\\';
+      frame[o++] = static_cast<char>(c);
+    } else if (c < 0x20) {
+      static const char kHex[] = "0123456789abcdef";
+      frame[o++] = '\\'; frame[o++] = 'u'; frame[o++] = '0'; frame[o++] = '0';
+      frame[o++] = kHex[c >> 4]; frame[o++] = kHex[c & 15];
+    } else {
+      frame[o++] = static_cast<char>(c);
+    }
+  }
+  frame[o++] = '"';
+  frame[o++] = '}';
+  frame[o++] = '\n';
+  const int written = uart_write_bytes(kControllerUart, frame, o);
+  volatile char *wipe = frame;
+  for (size_t i = 0; i < sizeof(frame); ++i) wipe[i] = 0;
+  if (written != static_cast<int>(o)) {
+    Serial.println("[LINK] unlock write failed");
+    linkStats.txFailures++;
+    return false;
+  }
+  Serial.println("[LINK] unlock sent");  // never the PIN
+  return true;
+}
+
+bool FidokeyLink::lockKey() {
+  if (!connected()) return false;
+  JsonDocument document;
+  document["cmd"] = "lock";
   return writeCommand(document);
 }
 

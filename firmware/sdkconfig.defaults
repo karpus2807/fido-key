@@ -26,13 +26,13 @@ CONFIG_ESP_HTTPS_SERVER_ENABLE=y
 # over an unpaired GATT write.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_MAX_BONDS=8
-CONFIG_BT_NIMBLE_MAX_CCCDS=16
+CONFIG_BT_NIMBLE_MAX_CCCDS=48
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
 CONFIG_BT_NIMBLE_SVC_GAP_DEVICE_NAME="Fidokey"
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
@@ -41,3 +41,41 @@ CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
 CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_SM_LEGACY=y
 
+
+# The router (08:40:f3:f0:ea:84) keeps timing out its block-ack session toward the S3
+# (DELBA reason 39 every ~2 s), which stalls TCP for seconds. Disable AMPDU RX.
+# CONFIG_ESP_WIFI_AMPDU_RX_ENABLED is not set
+CONFIG_BT_NIMBLE_SM_SC_ONLY=1
+
+# SUR-56 memory: move Wi-Fi/LWIP, NimBLE host buffers, large TLS buffers and
+# selected static buffers to PSRAM; keep secrets (OTP secrets, PIN state,
+# Wi-Fi passwords) in internal RAM. Trace facility for stack high-water logs.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+
+# SUR-60 S3 offload: mDNS task stack + mDNS records in PSRAM (no secrets there),
+# non-ISR ringbuffer code in flash (frees IRAM = internal heap). ISR variants stay in IRAM.
+CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
+CONFIG_MDNS_MEMORY_ALLOC_SPIRAM=y
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+
+# SUR-63: sys_evt had 592 B free, ipc0 392 B
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
+CONFIG_ESP_IPC_TASK_STACK_SIZE=1536
+
+# SUR-65 secure-boot prep (nothing permanent): OTA rollback support in the app
+# (the flashed bootloader is NOT replaced in this step), quieter bootloader so a
+# future Secure Boot v2 + flash-encryption bootloader stays below 0x8000.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# Measured (SUR-65, IDF 5.5.1): SB v2 + FE release bootloader = 0x9000 at WARN/ERROR
+# (too big for 0x8000), 0x6000 at NONE. NONE keeps the partition table at 0x8000.
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+# CONFIG_FIDOKEY_KBD_TRACE_LOG is not set
+
+# Stage A: NVS encryption with the HMAC scheme, key in eFuse BLOCK_KEY5
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y
+CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=5

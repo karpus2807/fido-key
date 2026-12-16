@@ -1,6 +1,7 @@
 #include "ctaphid.h"
 #include "fido_engine.h"
 #include "fido_crypto.h"
+#include "ctapble.h"
 #include <string.h>
 #include "esp_timer.h"
 
@@ -36,6 +37,7 @@ static void reset_pending(ctaphid_t *h) {
     h->active_cid=0; h->received=0; h->expected=0; h->next_seq=0; h->pending_cmd=0;
     h->approval_nonce=0;
     h->waiting_for_touch=false;h->last_keepalive_ms=0;
+    h->waiting_for_unlock=false;h->unlock_started_ms=0;
     memset(h->buffer,0,sizeof(h->buffer));
 }
 static void reply(ctaphid_t *h, uint32_t cid, uint8_t command, const uint8_t *buf, size_t size) {
@@ -92,8 +94,26 @@ static uint32_t allocate(ctaphid_t *h, uint32_t ms) {
     }
     return 0;
 }
+/* All CTAPHID transports (USB, BLE HID). The main loop runs them in one task,
+ * so fido_execute never overlaps; only one may wait for user presence. */
+#define MAX_HID_INSTANCES 2
+static ctaphid_t *s_instances[MAX_HID_INSTANCES];
 void ctaphid_init(ctaphid_t *h,ctaphid_emit_t emit,ctaphid_random_t random,void *ctx) {
     memset(h,0,sizeof(*h)); h->emit=emit; h->random=random; h->ctx=ctx;
+    for (int i=0;i<MAX_HID_INSTANCES;i++) {
+        if (s_instances[i]==h) return;
+        if (!s_instances[i]) { s_instances[i]=h; return; }
+    }
+}
+bool ctaphid_transport_busy(void){
+    for (int i=0;i<MAX_HID_INSTANCES;i++) if (s_instances[i] && s_instances[i]->active_cid) return true;
+    return false;
+}
+static bool other_waiting(const ctaphid_t *h){
+    for (int i=0;i<MAX_HID_INSTANCES;i++)
+        if (s_instances[i] && s_instances[i]!=h &&
+            (s_instances[i]->waiting_for_touch || s_instances[i]->waiting_for_unlock)) return true;
+    return false;
 }
 /* CTAPHID_KEEPALIVE(PROCESSING) while a long synchronous CBOR command (PIN
  * PBKDF2) runs in this task. Rate-limited to one per 100 ms. */
@@ -120,6 +140,20 @@ static void process(ctaphid_t *h) {
     const uint8_t *p=h->buffer;
     uint16_t len=h->expected;
     if(h->pending_cmd==CMD_CBOR){
+        if(ctapble_active() || other_waiting(h)){
+            /* A BLE request is running (one CTAP request at a time). */
+            err(h,cid,ERROR_BUSY);
+            reset_pending(h);
+            return;
+        }
+        if(len>0 && (p[0]==0x01 || p[0]==0x02) && !fc_is_unlocked()){
+            /* Locked: never ask the browser for a PIN. Hold the request until
+             * the PIN is entered on the display (ctaphid_tick resumes it). */
+            h->waiting_for_unlock=true;
+            h->unlock_started_ms=h->started_ms;
+            h->last_keepalive_ms=0;
+            return;
+        }
         if(fc_is_unlocked() && len>0 &&
            (p[0]==0x01 || (p[0]==0x02 && !fido_is_preflight(p,len)))){
             /* Validate the request before asking for touch: run it as a dry
@@ -175,6 +209,29 @@ bool ctaphid_reject_for_nonce(ctaphid_t *h, uint32_t nonce) {
 }
 void ctaphid_tick(ctaphid_t *h,uint32_t ms){
     if(!h->active_cid)return;
+    if(h->waiting_for_unlock){
+        if(fc_is_unlocked()){
+            /* Unlocked on the display: resume the held request (dry check,
+             * then the normal approval wait with a fresh 30 s window). */
+            h->waiting_for_unlock=false;
+            h->started_ms=ms;
+            h->last_keepalive_ms=0;
+            process(h);
+            return;
+        }
+        if((uint32_t)(ms-h->unlock_started_ms)>CTAPHID_UNLOCK_WAIT_MS){
+            uint32_t cid=h->active_cid;
+            const uint8_t status=0x2f; /* CTAP2_ERR_USER_ACTION_TIMEOUT */
+            reset_pending(h);
+            reply(h,cid,CMD_CBOR,&status,1);return;
+        }
+        if((uint32_t)(ms-h->last_keepalive_ms)>=100u){
+            uint8_t status=0x02; /* UP_NEEDED: user action on the display */
+            reply(h,h->active_cid,CMD_KEEPALIVE,&status,1);
+            h->last_keepalive_ms=ms;
+        }
+        return;
+    }
     uint32_t elapsed=(uint32_t)(ms-h->started_ms);
     if(h->waiting_for_touch){
         if(elapsed>30000u){
@@ -219,7 +276,7 @@ void ctaphid_receive(ctaphid_t *h,const uint8_t f[CTAPHID_FRAME_SIZE],uint32_t m
         }
         if (!known(h,cid)) {err(h,cid,ERROR_INVALID_CHANNEL);return;}
         if (cmd==CMD_CANCEL) {
-            if(cid==h->active_cid && h->waiting_for_touch && len==0) {
+            if(cid==h->active_cid && (h->waiting_for_touch || h->waiting_for_unlock) && len==0) {
                 /* CTAPHID_CANCEL while waiting for user presence: the pending
                  * CBOR request is answered with CTAP2_ERR_KEEPALIVE_CANCEL. */
                 const uint8_t status=0x2d;
@@ -240,6 +297,9 @@ void ctaphid_receive(ctaphid_t *h,const uint8_t f[CTAPHID_FRAME_SIZE],uint32_t m
         if (!known(h,cid)) {err(h,cid,ERROR_INVALID_CHANNEL);return;}
         /* Spec: a continuation packet for a channel that is not expecting one is ignored. */
         if (!h->active_cid || cid!=h->active_cid) {return;}
+        /* Message already complete (e.g. waiting for touch/unlock): extra
+         * continuation packets must not re-run process(). */
+        if (h->received>=h->expected || h->waiting_for_touch || h->waiting_for_unlock) {return;}
         if (f[4]!=h->next_seq) {
             reset_pending(h);err(h,cid,ERROR_INVALID_SEQ);return;
         }

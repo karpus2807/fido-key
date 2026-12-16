@@ -29,6 +29,8 @@ typedef enum {
     DISPLAY_CMD_OTP_TYPE,
     DISPLAY_CMD_TYPE_ENTER,
     DISPLAY_CMD_STA_ENABLE,
+    DISPLAY_CMD_UNLOCK,   /* boot unlock: {"cmd":"unlock","pin":"..."} -> pin_new */
+    DISPLAY_CMD_LOCK,
 } display_command_type_t;
 
 typedef struct {

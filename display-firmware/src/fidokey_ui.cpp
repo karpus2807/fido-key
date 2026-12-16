@@ -2,6 +2,7 @@
 #include <cstdlib>
 
 #include <cstring>
+#include <esp_heap_caps.h>
 #include <lvgl.h>
 
 #include "display_actions.h"
@@ -18,7 +19,7 @@ constexpr int kTabW = 96;
 constexpr int kTabCount = 5;
 
 enum class Page { Home, Radio, RadioDsp, Codes, Settings };
-constexpr int kOtpSlots = 30;
+constexpr int kOtpSlots = kFidokeyMaxAccounts;
 
 enum class HeapPhase {
   Idle,
@@ -100,6 +101,12 @@ lv_obj_t *bleConnCount;
 lv_obj_t *dspStatusLabel;
 lv_obj_t *fidoOverlay;
 lv_obj_t *fidoTitle;
+// Boot-unlock lock screen (FIDO PIN typed here, verified by the S3).
+lv_obj_t *lockOverlay;
+lv_obj_t *lockBox;
+lv_obj_t *lockMsg;
+lv_obj_t *lockInfo;
+uint32_t lockBusyUntil;
 lv_obj_t *fidoDetail;
 lv_obj_t *nameBox;
 lv_obj_t *issuerBox;
@@ -113,6 +120,16 @@ lv_obj_t *otpDetailAccount;
 lv_obj_t *otpDetailMeta;
 lv_obj_t *otpDetailCode;
 lv_obj_t *otpDetailCount;
+lv_obj_t *otpDetailStatus;
+lv_obj_t *otpHintLabels[5];
+int slotPaint[5];
+enum class TypeUi { Idle, Typing, Done, Error };
+TypeUi typeUi = TypeUi::Idle;
+int typeIdx = -1;
+uint32_t typeSince = 0;
+uint32_t typeUntil = 0;
+bool typeWaiting = false;
+char typeMsg[48] = "";
 lv_obj_t *pinOldBox;
 lv_obj_t *pinNewBox;
 lv_obj_t *pinConfirmBox;
@@ -156,11 +173,26 @@ lv_obj_t *dspApPassBox;
 lv_obj_t *dspApPassConfirm;
 lv_obj_t *swDspAp;
 lv_obj_t *shadeNetLabel;
-lv_obj_t *otpValueLabels[kOtpSlots];
-lv_obj_t *otpCountLabels[kOtpSlots];
-int otpShownCount = 0;
-int codesNameCount = 0;
-char codesNames[kOtpSlots][96];
+// Codes page: a fixed pool of rows that is re-filled in place (paged). The old
+// page created ~7 LVGL objects per account (~230 for 30 accounts, ~55 KB of
+// heap) and rebuilt all of them whenever a name changed, which ran the CYD
+// (no PSRAM, ~77 KB free) out of memory: LVGL then hung in its assert or
+// dereferenced a NULL object and the board rebooted with a white screen.
+constexpr int kCodesPerPage = 5;
+constexpr uint32_t kCodesMinHeap = 12 * 1024;   // refuse to build rows below this
+constexpr uint32_t kCodesMinBlock = 4 * 1024;
+lv_obj_t *otpRows[kCodesPerPage];
+lv_obj_t *otpNameLabels[kCodesPerPage];
+lv_obj_t *otpValueLabels[kCodesPerPage];
+lv_obj_t *otpCountLabels[kCodesPerPage];
+int otpRowIdx[kCodesPerPage];   // S3 account idx per row, -1 = empty
+int otpShownCount = 0;          // rows that exist (0 = list not built)
+int codesPage = 0;
+bool codesAddMode = false;
+lv_obj_t *codesPagerLabel;
+lv_obj_t *codesPrevBtn;
+lv_obj_t *codesNextBtn;
+lv_obj_t *codesEmptyLabel;
 
 Page page = Page::Home;
 FidokeyState state;
@@ -205,6 +237,12 @@ const lv_color_t kMuted = lv_color_hex(0x94A3B8);
 const lv_color_t kDanger = lv_color_hex(0xF87171);
 const lv_color_t kWarn = lv_color_hex(0xFBBF24);
 const lv_color_t kOk = lv_color_hex(0x34D399);
+// Codes list rows look like buttons and react to touch.
+const lv_color_t kRowBg = lv_color_hex(0x1F2B42);
+const lv_color_t kRowPress = lv_color_hex(0x2D6A73);
+const lv_color_t kRowTyping = lv_color_hex(0x5A4A12);
+const lv_color_t kRowDone = lv_color_hex(0x14503A);
+const lv_color_t kRowError = lv_color_hex(0x5A2328);
 const lv_color_t kShade = lv_color_hex(0x0F172A);
 
 void logHeap(const char *tag) {
@@ -270,7 +308,90 @@ constexpr int kKbToggleH = 28;
 void layoutKbToggle();
 void armKeyboard(lv_obj_t *target);
 
+// SUR-62: eye (show/hide) toggles on every password/PIN field. Each field is
+// hidden by default and hidden again when it is cleared or submitted, when the
+// keyboard or its page closes, when the lock screen shows and when the display
+// sleeps. Field contents are never logged.
+struct EyeEntry {
+  lv_obj_t *ta;
+  lv_obj_t *icon;
+};
+constexpr int kEyeMax = 12;
+EyeEntry eyes[kEyeMax];
+
+void eyeSetShown(EyeEntry &e, bool shown) {
+  if (!e.ta) return;
+  lv_textarea_set_password_mode(e.ta, !shown);
+  if (e.icon)
+    lv_label_set_text(e.icon, shown ? LV_SYMBOL_EYE_OPEN : LV_SYMBOL_EYE_CLOSE);
+}
+
+void hideAllPasswordFields() {
+  for (auto &e : eyes) eyeSetShown(e, false);
+}
+
+void onEyeToggle(lv_event_t *ev) {
+  lv_obj_t *ta = static_cast<lv_obj_t *>(lv_event_get_user_data(ev));
+  for (auto &e : eyes) {
+    if (e.ta == ta) {
+      eyeSetShown(e, lv_textarea_get_password_mode(ta));
+      return;
+    }
+  }
+}
+
+void onEyeFieldEvent(lv_event_t *ev) {
+  lv_obj_t *ta = lv_event_get_target(ev);
+  const lv_event_code_t code = lv_event_get_code(ev);
+  for (auto &e : eyes) {
+    if (e.ta != ta) continue;
+    if (code == LV_EVENT_DELETE) {
+      e.ta = nullptr;
+      e.icon = nullptr;
+    } else if (code == LV_EVENT_READY || code == LV_EVENT_CANCEL) {
+      eyeSetShown(e, false);
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+      const char *t = lv_textarea_get_text(ta);
+      if (!t || !t[0]) eyeSetShown(e, false);  // cleared
+    }
+    return;
+  }
+}
+
+// Puts an eye button right after the field (same row) and registers the field.
+void addEyeToggle(lv_obj_t *ta) {
+  if (!ta) return;
+  lv_obj_t *parent = lv_obj_get_parent(ta);
+  if (!parent) return;
+  EyeEntry *slot = nullptr;
+  for (auto &e : eyes)
+    if (!e.ta) { slot = &e; break; }
+  if (!slot) return;
+  lv_obj_t *btn = lv_btn_create(parent);
+  if (!btn) return;
+  lv_obj_set_size(btn, 42, 36);
+  lv_obj_set_style_pad_all(btn, 0, 0);
+  lv_obj_set_style_radius(btn, 4, 0);
+  lv_obj_set_style_shadow_width(btn, 0, 0);
+  lv_obj_set_style_bg_color(btn, lv_obj_get_style_bg_color(ta, 0), 0);
+  lv_obj_set_style_border_width(btn, 1, 0);
+  lv_obj_set_style_border_color(btn, lv_obj_get_style_border_color(ta, 0), 0);
+  lv_obj_set_ext_click_area(btn, 4);
+  lv_obj_t *icon = lv_label_create(btn);
+  lv_label_set_text(icon, LV_SYMBOL_EYE_CLOSE);
+  lv_obj_set_style_text_color(icon, lv_obj_get_style_text_color(ta, 0), 0);
+  lv_obj_center(icon);
+  lv_obj_move_to_index(btn, lv_obj_get_index(ta) + 1);
+  lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICK_FOCUSABLE);  // keep focus in the field
+  lv_obj_add_event_cb(btn, onEyeToggle, LV_EVENT_CLICKED, ta);
+  slot->ta = ta;
+  slot->icon = icon;
+  lv_obj_add_event_cb(ta, onEyeFieldEvent, LV_EVENT_ALL, nullptr);
+  lv_textarea_set_password_mode(ta, true);
+}
+
 void hideKeyboard() {
+  hideAllPasswordFields();
   if (keyboard) lv_obj_add_flag(keyboard, LV_OBJ_FLAG_HIDDEN);
   if (tabBar) lv_obj_clear_flag(tabBar, LV_OBJ_FLAG_HIDDEN);
   layoutKbToggle();
@@ -299,7 +420,8 @@ void disarmKeyboard() {
 void layoutKbToggle() {
   if (!kbToggle || !kbToggleLabel) return;
   const bool fidoUp = fidoOverlay && !lv_obj_has_flag(fidoOverlay, LV_OBJ_FLAG_HIDDEN);
-  if (!kbArmed || fidoUp) {
+  const bool lockUp = lockOverlay && !lv_obj_has_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+  if (!kbArmed || fidoUp || lockUp) {
     lv_obj_add_flag(kbToggle, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(kbToggle, LV_OBJ_FLAG_CLICKABLE);
     return;
@@ -350,6 +472,48 @@ void updateCountdownOverlay() {
   lv_obj_move_foreground(cdOverlay);
 }
 
+// SUR-65: full-screen "Firmware update" overlay while the S3 installs an OTA
+// upload. Hidden when no OTA message arrived for 15 s (or on "OTA -1").
+lv_obj_t *otaOverlay;
+lv_obj_t *otaBar;
+lv_obj_t *otaPctLabel;
+lv_obj_t *otaHint;
+constexpr uint32_t kOtaOverlayTimeoutMs = 15000;
+uint32_t otaSeenSeq = 0;
+uint32_t otaLastMsgMs = 0;
+bool otaVisible = false;
+
+void updateOtaOverlay() {
+  if (!otaOverlay) return;
+  const uint32_t now = millis();
+  if (state.otaSeq != otaSeenSeq) {
+    otaSeenSeq = state.otaSeq;
+    otaLastMsgMs = state.otaMs ? state.otaMs : 1;
+    if (state.otaState >= 0) {
+      const bool restarting = state.otaState > 100;
+      const int pct = restarting ? 100 : state.otaState;
+      lv_bar_set_value(otaBar, pct, LV_ANIM_OFF);
+      if (restarting) {
+        lv_label_set_text(otaPctLabel, "100%");
+        lv_label_set_text(otaHint, "Restarting…\nAfter the restart, unlock with your PIN.");
+      } else {
+        lv_label_set_text_fmt(otaPctLabel, "%d%%", pct);
+        lv_label_set_text(otaHint, pct >= 100 ? "Verifying firmware…" : "Installing firmware…\nPlease do not disconnect power.");
+      }
+      if (!otaVisible) {
+        lv_obj_clear_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN);
+        otaVisible = true;
+      }
+      lv_obj_move_foreground(otaOverlay);
+    }
+  }
+  const bool timedOut = otaLastMsgMs && (uint32_t)(now - otaLastMsgMs) > kOtaOverlayTimeoutMs;
+  if (otaVisible && (state.otaState < 0 || timedOut)) {
+    lv_obj_add_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN);
+    otaVisible = false;
+  }
+}
+
 void hideResetCompleteBanner() {
   if (resetOverlay) lv_obj_add_flag(resetOverlay, LV_OBJ_FLAG_HIDDEN);
   resetUntil = 0;
@@ -376,6 +540,7 @@ void showToast(const char *text, bool error) {
   lv_obj_set_style_text_color(toast, error ? kDanger : kOk, 0);
   lv_obj_clear_flag(toast, LV_OBJ_FLAG_HIDDEN);
   lv_obj_align(toast, LV_ALIGN_BOTTOM_MID, 0, -(kTabH + 4));
+  lv_obj_move_foreground(toast);   // above the detail/lock overlays
   toastUntil = millis() + 3200;
 }
 
@@ -392,6 +557,9 @@ void syncRadioSwitches();
 void refreshLiveStatus();
 void hideOtpDetail();
 void showOtpDetail(int idx, bool typeCode);
+void beginTyping(int idx);
+void setTextIfChanged(lv_obj_t *label, const char *text);
+void setColorIfChanged(lv_obj_t *obj, lv_color_t color);
 void fillOtpDetail();
 void createOtpDetailOverlay(lv_obj_t *root);
 void attachTextInput(lv_obj_t *ta);
@@ -475,8 +643,8 @@ void syncBrightnessWidgets() {
   brightnessSyncing = false;
   char line[32];
   snprintf(line, sizeof(line), "Brightness %d%%", percent);
-  if (shadeBrightLabel) lv_label_set_text(shadeBrightLabel, line);
-  if (settingsBrightLabel) lv_label_set_text(settingsBrightLabel, line);
+  setTextIfChanged(shadeBrightLabel, line);
+  setTextIfChanged(settingsBrightLabel, line);
 }
 
 void onAutoToggle(lv_event_t *event) {
@@ -649,7 +817,9 @@ void formatS3StaLine(char *buf, size_t n) {
       snprintf(buf, n, "STA: %s  %s  %ddBm", ssid, ip, state.rssi);
     return;
   }
-  if (state.staOn && state.staSsid.length())
+  if (!state.staEnabled)
+    snprintf(buf, n, "STA: off");
+  else if (state.staOn && state.staSsid.length())
     snprintf(buf, n, "STA: connecting to %s", state.staSsid.c_str());
   else
     snprintf(buf, n, "STA: not connected");
@@ -736,15 +906,18 @@ void refreshNetworkDetails() {
   }
 }
 
+lv_obj_t *makeRow(lv_obj_t *parent);
 lv_obj_t *makePasswordBox(lv_obj_t *parent, const char *placeholder) {
-  lv_obj_t *box = lv_textarea_create(parent);
-  lv_obj_set_width(box, LV_PCT(100));
+  lv_obj_t *row = makeRow(parent);   // field + eye button
+  lv_obj_t *box = lv_textarea_create(row ? row : parent);
+  lv_obj_set_flex_grow(box, 1);
   lv_obj_set_height(box, 36);
   lv_textarea_set_password_mode(box, true);
   lv_textarea_set_one_line(box, true);
   lv_textarea_set_max_length(box, 64);
   lv_textarea_set_placeholder_text(box, placeholder);
   attachTextInput(box);
+  addEyeToggle(box);
   return box;
 }
 
@@ -841,6 +1014,7 @@ void onTab(lv_event_t *event) {
   addNetworkMode = false;
   advancedOpen = false;
   confirmDeleteIdx = -1;
+  codesAddMode = false;
   hideOtpDetail();
   renderPage();
   if (page == Page::Codes) displayRefresh();
@@ -884,13 +1058,20 @@ void clearHost() {
   homeUsbValue = homeS3Value = homeWifiValue = homeBleValue = homeClockValue = homeSeValue = nullptr;
   homeInfoLine = homeDspLine = nullptr;
   otpShownCount = 0;
-  for (int i = 0; i < kOtpSlots; i++) otpValueLabels[i] = otpCountLabels[i] = nullptr;
+  for (int i = 0; i < kCodesPerPage; i++) {
+    otpRows[i] = otpNameLabels[i] = otpValueLabels[i] = otpCountLabels[i] = nullptr;
+    otpRowIdx[i] = -1;
+  }
+  codesPagerLabel = codesPrevBtn = codesNextBtn = codesEmptyLabel = nullptr;
+  for (int i = 0; i < kCodesPerPage; i++) { otpHintLabels[i] = nullptr; slotPaint[i] = -1; }
+  scrollGesture = false;   // a stale flag from a previous page must not swallow taps
 }
 
 void onScrollerGesture(lv_event_t *event) {
   const lv_event_code_t code = lv_event_get_code(event);
   if (code == LV_EVENT_PRESSED) scrollGesture = false;
   else if (code == LV_EVENT_SCROLL_BEGIN) scrollGesture = true;
+  else if (code == LV_EVENT_SCROLL_END || code == LV_EVENT_RELEASED) scrollGesture = false;
 }
 
 void onTextInputClicked(lv_event_t *event) {
@@ -933,6 +1114,7 @@ void configureScroller(lv_obj_t *obj) {
   lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
   lv_obj_add_event_cb(obj, onScrollerGesture, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(obj, onScrollerGesture, LV_EVENT_SCROLL_BEGIN, nullptr);
+  lv_obj_add_event_cb(obj, onScrollerGesture, LV_EVENT_SCROLL_END, nullptr);
 }
 
 lv_obj_t *makeCard(lv_obj_t *parent) {
@@ -1022,7 +1204,6 @@ void onReject(lv_event_t *) {
 }
 
 void onScan(lv_event_t *) {
-  showToast("Scanning Wi-Fi...", false);
   displayScanWifi();
 }
 
@@ -1031,7 +1212,7 @@ void onScanBle(lv_event_t *) {
     showToast("Turn S3 Bluetooth on first", true);
     return;
   }
-  if (displayScanBle()) showToast("Scanning Bluetooth...", false);
+  if (displayScanBle()) {}
   else showToast("Bluetooth scan failed", true);
 }
 
@@ -1042,7 +1223,7 @@ void onBleDevice(lv_event_t *event) {
     showToast("Turn S3 Bluetooth on first", true);
     return;
   }
-  if (displayConnectBle(addr)) showToast("Connecting Bluetooth...", false);
+  if (displayConnectBle(addr)) {}
   else showToast("Bluetooth connect failed", true);
 }
 
@@ -1056,14 +1237,14 @@ void onForgetBle(lv_event_t *event) {
     return;
   }
   confirmAddr.clear();
-  if (displayForgetBle(addr)) showToast("Forgetting Bluetooth device...", false);
+  if (displayForgetBle(addr)) {}
   else showToast("Forget failed", true);
 }
 
 void onSelectSavedWifi(lv_event_t *event) {
   const char *ssid = static_cast<char *>(lv_event_get_user_data(event));
   if (!ssid || !ssid[0]) return;
-  if (displayConnectWifi(ssid, "")) showToast("Connecting to saved Wi-Fi...", false);
+  if (displayConnectWifi(ssid, "")) {}
   else showToast("Wi-Fi connect failed", true);
 }
 
@@ -1077,17 +1258,17 @@ void onForgetWifi(lv_event_t *event) {
     return;
   }
   confirmSsid.clear();
-  if (displayForgetWifi(ssid)) showToast("Removing saved Wi-Fi...", false);
+  if (displayForgetWifi(ssid)) {}
   else showToast("Forget failed", true);
 }
 
 void onBlePairAccept(lv_event_t *) {
-  if (displayBlePair(true)) showToast("Accepting pairing...", false);
+  if (displayBlePair(true)) {}
   else showToast("Pairing reply failed", true);
 }
 
 void onBlePairReject(lv_event_t *) {
-  if (displayBlePair(false)) showToast("Rejecting pairing...", false);
+  if (displayBlePair(false)) {}
   else showToast("Pairing reply failed", true);
 }
 
@@ -1105,7 +1286,6 @@ void onBlePasskeySend(lv_event_t *) {
     return;
   }
   if (displayBlePasskey(static_cast<uint32_t>(value))) {
-    showToast("Sending passkey...", false);
     lv_textarea_set_text(blePairPassBox, "");
     hideKeyboard();
   } else {
@@ -1185,7 +1365,6 @@ void onConnect(lv_event_t *) {
     return;
   }
   if (displayConnectWifi(join)) {
-    showToast("Connecting...", false);
     if (passwordBox) lv_textarea_set_text(passwordBox, "");
     if (userBox) lv_textarea_set_text(userBox, "");
     if (anonBox) lv_textarea_set_text(anonBox, "");
@@ -1222,7 +1401,6 @@ void onNetwork(lv_event_t *event) {
 }
 
 void onDspScan(lv_event_t *) {
-  showToast("Scanning display Wi-Fi...", false);
   if (!displayDspScanWifi()) {
     dsp = displayRadioSnapshot();
     showRadioError(dsp.lastError, "Display scan failed");
@@ -1235,7 +1413,6 @@ void onDspConnect(lv_event_t *) {
   if (dspPendingSsid.isEmpty() || !dspPasswordBox) return;
   const char *password = lv_textarea_get_text(dspPasswordBox);
   if (displayDspConnectWifi(dspPendingSsid, password ? password : "")) {
-    showToast("Connecting display Wi-Fi...", false);
     lv_textarea_set_text(dspPasswordBox, "");
     hideKeyboard();
   } else {
@@ -1353,9 +1530,11 @@ void fillSavedWifiList() {
     lv_obj_t *label = makeLabel(row, line, &lv_font_montserrat_12, kText);
     lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
     lv_obj_set_flex_grow(label, 1);
-    lv_obj_set_width(label, 0);
+    lv_obj_set_width(label, 1);
+    lv_obj_set_height(label, lv_font_get_line_height(&lv_font_montserrat_12));
     if (state.savedWifi[i].connected) {
-      makeWrapped(row, "Connected", &lv_font_montserrat_12, kOk);
+      lv_obj_t *connLbl = makeWrapped(row, "Connected", &lv_font_montserrat_12, kOk);
+      if (connLbl) lv_obj_set_width(connLbl, LV_SIZE_CONTENT);
     } else {
       makeAction(row, "Join", 70, kAccent, onSelectSavedWifi,
                  const_cast<char *>(wifiSaved[i].c_str()));
@@ -1419,9 +1598,11 @@ void fillBleLists() {
         lv_obj_t *label = makeLabel(row, line, &lv_font_montserrat_12, kText);
         lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
         lv_obj_set_flex_grow(label, 1);
-        lv_obj_set_width(label, 0);
+        lv_obj_set_width(label, 1);
+        lv_obj_set_height(label, lv_font_get_line_height(&lv_font_montserrat_12));
         if (state.bleBonds[i].connected) {
-          makeWrapped(row, "Connected", &lv_font_montserrat_12, kOk);
+          lv_obj_t *connLbl = makeWrapped(row, "Connected", &lv_font_montserrat_12, kOk);
+          if (connLbl) lv_obj_set_width(connLbl, LV_SIZE_CONTENT);
         } else {
           makeAction(row, "Connect", 90, kAccent, onBleDevice,
                      const_cast<char *>(bondSaved[i].c_str()));
@@ -1459,6 +1640,100 @@ void updateFidoRequestOverlay() {
   lv_obj_clear_flag(fidoOverlay, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(fidoOverlay);
   layoutKbToggle();
+}
+
+// ---- Boot unlock lock screen ----
+#ifdef FK_TEST_SIM
+bool lockScreenWanted() { return false; }   // test build: lock screen never covers the UI
+#else
+bool lockScreenWanted() { return state.connected && state.pinSet && state.locked; }
+#endif
+
+// Zeroize the textarea's text buffer in place, then clear it. In password
+// mode lv_textarea_get_text() returns the real (hidden) text buffer.
+void wipeTextArea(lv_obj_t *ta) {
+  if (!ta) return;
+  const char *t = lv_textarea_get_text(ta);
+  if (t) {
+    volatile char *p = const_cast<char *>(t);
+    const size_t n = strlen(t);
+    for (size_t i = 0; i < n; ++i) p[i] = 0;
+  }
+  lv_textarea_set_text(ta, "");
+}
+
+void setLockMsg(const char *text, lv_color_t color) {
+  if (!lockMsg) return;
+  lv_label_set_text(lockMsg, text ? text : "");
+  lv_obj_set_style_text_color(lockMsg, color, 0);
+}
+
+void onLockUnlock(lv_event_t *event) {
+  const lv_event_code_t code = lv_event_get_code(event);
+  if (code != LV_EVENT_CLICKED && code != LV_EVENT_READY) return;
+  if (!lockBox) return;
+  const uint32_t now = millis();
+  if (lockBusyUntil && (int32_t)(now - lockBusyUntil) < 0) return;  // check running
+  const char *pin = lv_textarea_get_text(lockBox);
+  const size_t n = pin ? strlen(pin) : 0;
+  if (n < 12 || n > 63) {
+    wipeTextArea(lockBox);
+    setLockMsg("PIN must be 12-63 characters", kDanger);
+    return;
+  }
+  const bool sent = displayUnlock(pin);  // builds + wipes its own frame buffer
+  wipeTextArea(lockBox);
+  if (!sent) {
+    setLockMsg("Key not connected - try again", kDanger);
+    return;
+  }
+  lockBusyUntil = now + 8000;
+  setLockMsg("Checking PIN...", kWarn);
+}
+
+void onLockKey(lv_event_t *) {
+  if (!displayLockKey()) showToast("Key not connected", true);
+}
+
+void updateLockOverlay() {
+  if (!lockOverlay) return;
+  const bool show = lockScreenWanted();
+  const bool hidden = lv_obj_has_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+  if (!show) {
+    if (!hidden) {
+      wipeTextArea(lockBox);
+      lockBusyUntil = 0;
+      lv_obj_add_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_clear_flag(lockOverlay, LV_OBJ_FLAG_CLICKABLE);
+      disarmKeyboard();
+      Serial.println("[LOCK] screen hidden (unlocked)");
+    }
+    return;
+  }
+  if (lockInfo) {
+    char line[96];
+    if (state.unlockWait)
+      snprintf(line, sizeof(line), "A browser is waiting. Enter your FIDO PIN.  Tries left: %d",
+               state.pinRetries);
+    else
+      snprintf(line, sizeof(line), "Enter your FIDO PIN to unlock.  Tries left: %d",
+               state.pinRetries);
+    if (strcmp(lv_label_get_text(lockInfo), line) != 0) lv_label_set_text(lockInfo, line);
+  }
+  if (lockBusyUntil && (int32_t)(millis() - lockBusyUntil) >= 0) {
+    lockBusyUntil = 0;
+    setLockMsg("No answer from the key - try again", kDanger);
+  }
+  if (hidden) {
+    Serial.println("[LOCK] screen shown");
+    hideAllPasswordFields();
+    if (fidoOverlay && !lv_obj_has_flag(fidoOverlay, LV_OBJ_FLAG_HIDDEN)) dismissFidoRequestOverlay();
+    lv_obj_add_flag(lockOverlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(lockOverlay);
+    setLockMsg("", kMuted);
+    armKeyboard(lockBox);  // keyboard stays in front of the overlay
+  }
 }
 
 void setSwitchEnabled(lv_obj_t *sw, bool enabled) {
@@ -1513,7 +1788,8 @@ LinkLight bestLight(LinkLight a, LinkLight b) {
 LinkLight s3WifiLight() {
   if (!state.connected) return LinkLight::Off;
   if (state.station) return LinkLight::Up;
-  if (state.ap || state.staOn) return LinkLight::Wait;
+  // SUR-61: a saved SSID with station mode off is not "connecting".
+  if (state.ap || (state.staOn && state.staEnabled)) return LinkLight::Wait;
   return LinkLight::Off;
 }
 
@@ -1537,8 +1813,8 @@ LinkLight dspBleLight() {
 
 void setBadgeLight(lv_obj_t *badge, const char *text, LinkLight light) {
   if (!badge) return;
-  lv_label_set_text(badge, light == LinkLight::Off ? "" : text);
-  lv_obj_set_style_text_color(badge, linkColor(light), 0);
+  setTextIfChanged(badge, light == LinkLight::Off ? "" : text);
+  setColorIfChanged(badge, linkColor(light));
 }
 
 bool isEnterpriseAuth(uint8_t auth) {
@@ -1554,8 +1830,10 @@ const char *securitySuffix(const FidokeyNetwork *net) {
 
 void setFormVisible(lv_obj_t *obj, bool vis) {
   if (!obj) return;
-  if (vis) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  // lv_obj_add_flag(HIDDEN) invalidates even when already hidden: only touch on change.
+  const bool hidden = lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  if (vis && hidden) lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+  else if (!vis && !hidden) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
 }
 
 void syncJoinForm() {
@@ -1591,7 +1869,7 @@ lv_obj_t *makeStatusCard(lv_obj_t *parent, const char *title) {
 void setStatusValue(lv_obj_t *lbl, const char *text, lv_color_t color) {
   if (!lbl || !text) return;
   if (strcmp(lv_label_get_text(lbl), text) != 0) lv_label_set_text(lbl, text);
-  lv_obj_set_style_text_color(lbl, color, 0);
+  setColorIfChanged(lbl, color);
 }
 
 int64_t liveUnixTime() {
@@ -1717,6 +1995,13 @@ void renderHome() {
   homeDspNetLine = makeWrapped(net, "", &lv_font_montserrat_12, kText);
   homeDspApLine = makeWrapped(net, "", &lv_font_montserrat_12, kText);
   refreshNetworkDetails();
+
+  if (state.pinSet) {
+    lv_obj_t *lockCard = makeCard(pageHost);
+    lv_obj_t *lockRow = makeRow(lockCard);
+    makeLabel(lockRow, "FIDO key unlocked\n(locks again on power-off)", &lv_font_montserrat_12, kText);
+    makeAction(lockRow, LV_SYMBOL_CLOSE " Lock key", 130, kWarn, onLockKey, nullptr);
+  }
 }
 
 void renderRadio() {
@@ -1842,6 +2127,7 @@ void renderRadio() {
   lv_textarea_set_max_length(passwordBox, 64);
   lv_textarea_set_placeholder_text(passwordBox, "Password");
   attachTextInput(passwordBox);
+  addEyeToggle(passwordBox);
   makeAction(joinRow, "Join", 80, kOk, onConnect, nullptr);
 
   advancedBtn = makeAction(form, "Advanced", 120, kAccent, onAdvanced, nullptr);
@@ -1881,7 +2167,7 @@ void renderRadio() {
   makeAction(bleActions, "Scan Bluetooth", 160, kAccent, onScanBle, nullptr);
   if (state.bleCount > 0)
     makeAction(bleActions, "Disconnect", 120, kWarn, [](lv_event_t *) {
-      if (displayDisconnectBle("")) showToast("Disconnecting Bluetooth...", false);
+      displayDisconnectBle("");
     }, nullptr);
 
   lv_obj_t *bleCard = makeCard(pageHost);
@@ -1983,21 +2269,36 @@ void renderRadioDsp() {
   lv_textarea_set_max_length(dspPasswordBox, 64);
   lv_textarea_set_placeholder_text(dspPasswordBox, "Password");
   attachTextInput(dspPasswordBox);
+  addEyeToggle(dspPasswordBox);
   makeAction(joinRow, "Join", 80, kOk, onDspConnect, nullptr);
   fillDspNetworkList();
 }
 
-String otpHeading(const FidokeyAccount &a) {
-  if (a.issuer.length() && a.account.length()) return a.issuer + " · " + a.account;
-  if (a.issuer.length()) return a.issuer;
-  if (a.account.length()) return a.account;
-  return a.name;
+// "issuer · account" into a caller buffer (no String / heap churn).
+void otpHeadingBuf(const FidokeyAccount &a, char *out, size_t n) {
+  if (!out || n == 0) return;
+  if (!a.issuer.isEmpty() && !a.account.isEmpty())
+    snprintf(out, n, "%s · %s", a.issuer.c_str(), a.account.c_str());
+  else
+    snprintf(out, n, "%s", !a.issuer.isEmpty() ? a.issuer.c_str() : a.account.c_str());
+}
+
+void setTextIfChanged(lv_obj_t *label, const char *text) {
+  if (!label || !text) return;
+  if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
+// LVGL invalidates (and redraws) an object on every style set, even with an
+// identical value; guard it so an idle screen does not repaint every loop.
+void setColorIfChanged(lv_obj_t *obj, lv_color_t color) {
+  if (!obj) return;
+  if (lv_obj_get_style_text_color(obj, 0).full != color.full)
+    lv_obj_set_style_text_color(obj, color, 0);
 }
 
 void onTypeEnter(lv_event_t *event) {
   if (lv_event_get_code(event) != LV_EVENT_VALUE_CHANGED) return;
   const bool on = lv_obj_has_state(lv_event_get_target(event), LV_STATE_CHECKED);
-  if (displaySetTypeEnter(on)) showToast(on ? "Type Enter: on" : "Type Enter: off", false);
+  displaySetTypeEnter(on);
 }
 
 const FidokeyAccount *accountByIdx(int idx) {
@@ -2009,6 +2310,7 @@ const FidokeyAccount *accountByIdx(int idx) {
 
 void hideOtpDetail() {
   otpDetailIdx = -1;
+  confirmDeleteIdx = -1;
   if (otpDetailOverlay) lv_obj_add_flag(otpDetailOverlay, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -2020,8 +2322,7 @@ void fillOtpDetail() {
     return;
   }
   const char *issuer = detail->issuer.length() ? detail->issuer.c_str() : "—";
-  const char *account = detail->account.length() ? detail->account.c_str()
-                      : (detail->name.length() ? detail->name.c_str() : "—");
+  const char *account = detail->account.length() ? detail->account.c_str() : "—";
   if (strcmp(lv_label_get_text(otpDetailIssuer), issuer) != 0)
     lv_label_set_text(otpDetailIssuer, issuer);
   if (strcmp(lv_label_get_text(otpDetailAccount), account) != 0)
@@ -2065,17 +2366,7 @@ void showOtpDetail(int idx, bool typeCode) {
   lv_obj_clear_flag(otpDetailOverlay, LV_OBJ_FLAG_HIDDEN);
   lv_obj_move_foreground(otpDetailOverlay);
   Serial.printf("[PERF] detail-open %u us\n", (unsigned)(micros() - t0));
-  if (typeCode) {
-    if (displayTypeOtp(idx)) showToast("Typing code…", false);
-    else showToast("Could not type (USB?)", true);
-  }
-}
-
-void onOtpAccount(lv_event_t *event) {
-  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
-  if (scrollGesture) return;
-  const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
-  showOtpDetail(idx, true);
+  if (typeCode) beginTyping(idx);
 }
 
 void onCloseOtpDetail(lv_event_t *) {
@@ -2089,8 +2380,7 @@ void onOtpDetailScrim(lv_event_t *event) {
 
 void onTypeOtpDetail(lv_event_t *) {
   if (otpDetailIdx < 0) return;
-  if (displayTypeOtp(otpDetailIdx)) showToast("Typing code…", false);
-  else showToast("Could not type (USB?)", true);
+  beginTyping(otpDetailIdx);
 }
 
 void onAddAccount(lv_event_t *) {
@@ -2101,7 +2391,6 @@ void onAddAccount(lv_event_t *) {
   const bool hotp = kindSwitch && lv_obj_has_state(kindSwitch, LV_STATE_CHECKED);
   if (displayAddTotp(name ? name : "", secret ? secret : "", hotp ? "hotp" : "totp", 6, 30, 0,
                      issuer ? issuer : "", name ? name : "")) {
-    showToast("Sending account to S3...", false);
     lv_textarea_set_text(secretBox, "");
     hideKeyboard();
     displayRefresh();
@@ -2110,55 +2399,191 @@ void onAddAccount(lv_event_t *) {
   }
 }
 
-void onDeleteAccount(lv_event_t *event) {
-  const int idx = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+void onDeleteOtpDetail(lv_event_t *) {
+  const int idx = otpDetailIdx;
+  if (idx < 0) return;
   if (confirmDeleteIdx != idx) {
     confirmDeleteIdx = idx;
-    showToast("Tap delete again to confirm", false);
+    showToast("Tap Delete again to confirm", false);
     return;
   }
   confirmDeleteIdx = -1;
   if (displayDeleteTotp(idx)) {
-    showToast("Deleting account...", false);
+    hideOtpDetail();
     displayRefresh();
   } else {
     showToast("Delete failed", true);
   }
 }
 
-void rememberCodesNames() {
-  codesNameCount = 0;
-  memset(codesNames, 0, sizeof(codesNames));
-  for (size_t i = 0; i < state.accounts.size() && codesNameCount < kOtpSlots; i++) {
-    if (state.accounts[i].name.isEmpty() && state.accounts[i].issuer.isEmpty() &&
-        state.accounts[i].account.isEmpty())
-      continue;
-    const String key = otpHeading(state.accounts[i]);
-    strncpy(codesNames[codesNameCount], key.c_str(), 95);
-    codesNameCount++;
+bool codesHeapOk() {
+  return ESP.getFreeHeap() >= kCodesMinHeap &&
+         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= kCodesMinBlock;
+}
+
+int codesVisibleCount() {
+  int n = 0;
+  for (const auto &a : state.accounts)
+    if (a.used()) n++;
+  return n;
+}
+
+const FidokeyAccount *codesVisibleAt(int pos) {
+  if (pos < 0) return nullptr;
+  int n = 0;
+  for (const auto &a : state.accounts) {
+    if (!a.used()) continue;
+    if (n == pos) return &a;
+    n++;
+  }
+  return nullptr;
+}
+
+void setEnabled(lv_obj_t *obj, bool on) {
+  if (!obj) return;
+  if (on) lv_obj_clear_state(obj, LV_STATE_DISABLED);
+  else lv_obj_add_state(obj, LV_STATE_DISABLED);
+}
+
+// ---- Tap-to-type feedback -------------------------------------------------
+void paintTypeFeedback() {
+  const char *hint = typeUi == TypeUi::Typing ? (typeWaiting ? "Wait..." : "Typing...")
+                     : typeUi == TypeUi::Done ? LV_SYMBOL_OK " Typed"
+                     : typeUi == TypeUi::Error ? LV_SYMBOL_WARNING " Error" : "";
+  const lv_color_t color = typeUi == TypeUi::Typing ? kWarn
+                           : typeUi == TypeUi::Done ? kOk : kDanger;
+  const lv_color_t bg = typeUi == TypeUi::Typing ? kRowTyping
+                        : typeUi == TypeUi::Done ? kRowDone : kRowError;
+  for (int s = 0; s < kCodesPerPage; s++) {
+    if (!otpRows[s]) continue;
+    const bool mine = typeUi != TypeUi::Idle && otpRowIdx[s] >= 0 && otpRowIdx[s] == typeIdx;
+    const int code = mine ? 1 + static_cast<int>(typeUi) * 2 + (typeWaiting ? 1 : 0) : 0;
+    if (slotPaint[s] == code) continue;
+    slotPaint[s] = code;
+    lv_obj_set_style_bg_color(otpRows[s], mine ? bg : kRowBg, 0);
+    if (otpHintLabels[s]) {
+      lv_label_set_text(otpHintLabels[s], mine ? hint : LV_SYMBOL_KEYBOARD " " LV_SYMBOL_RIGHT);
+      lv_obj_set_style_text_color(otpHintLabels[s], mine ? color : kAccent, 0);
+    }
+  }
+  if (otpDetailStatus) {
+    const bool mine = typeUi != TypeUi::Idle && typeIdx == otpDetailIdx;
+    setTextIfChanged(otpDetailStatus, mine ? typeMsg : "Press Type to send the code to the PC");
+    setColorIfChanged(otpDetailStatus, mine ? color : kMuted);
   }
 }
 
-bool codesNamesChanged() {
-  int filled = 0;
-  for (size_t i = 0; i < state.accounts.size(); i++) {
-    if (state.accounts[i].name.isEmpty() && state.accounts[i].issuer.isEmpty() &&
-        state.accounts[i].account.isEmpty())
-      continue;
-    if (filled >= kOtpSlots) break;
-    if (filled >= codesNameCount ||
-        strncmp(codesNames[filled], otpHeading(state.accounts[i]).c_str(), 95) != 0)
-      return true;
-    filled++;
+void typeResult(bool ok, const char *msg) {
+  typeUi = ok ? TypeUi::Done : TypeUi::Error;
+  typeWaiting = false;
+  typeUntil = millis() + (ok ? 2500 : 4000);
+  snprintf(typeMsg, sizeof(typeMsg), "%s", msg && msg[0] ? msg : (ok ? "Typed" : "Error"));
+  Serial.printf("[CODES] type %s after %u ms\n", ok ? "ok" : "error",
+                static_cast<unsigned>(millis() - typeSince));
+  paintTypeFeedback();
+  if (!ok) showToast(typeMsg, true);
+}
+
+void beginTyping(int idx) {
+  const uint32_t now = millis();
+  if (typeUi == TypeUi::Typing && (uint32_t)(now - typeSince) < 2500) {
+    showToast("Still typing - wait a second", true);
+    return;
   }
-  return filled != codesNameCount;
+  typeIdx = idx;
+  typeSince = now;
+  typeWaiting = false;
+  if (!displayTypeOtp(idx)) {
+    typeResult(false, "Key not connected");
+    return;
+  }
+  typeUi = TypeUi::Typing;
+  snprintf(typeMsg, sizeof(typeMsg), "Typing code...");
+  Serial.printf("[CODES] type sent idx=%d\n", idx);
+  paintTypeFeedback();
+}
+
+// S3 answers every request with a notice: "Code typed", an error, or
+// "Waiting for next code" (code rolls over within a second).
+void handleTypeNotice(const char *text, bool err) {
+  if (typeUi != TypeUi::Typing || !text) return;
+  if (!err && strcmp(text, "Code typed") == 0) typeResult(true, "Typed");
+  else if (err) typeResult(false, text);
+  else if (strncmp(text, "Waiting", 7) == 0) {
+    typeWaiting = true;
+    snprintf(typeMsg, sizeof(typeMsg), "Waiting for next code...");
+    paintTypeFeedback();
+  }
+}
+
+void updateTypeFeedback() {
+  if (typeUi == TypeUi::Idle) return;
+  const uint32_t now = millis();
+  if (typeUi == TypeUi::Typing) {
+    if ((uint32_t)(now - typeSince) > (typeWaiting ? 5000u : 3000u))
+      typeResult(false, "No answer from key");
+  } else if ((int32_t)(now - typeUntil) >= 0) {
+    typeUi = TypeUi::Idle;
+    paintTypeFeedback();
+  }
+}
+
+// Re-fills the existing rows for the current page. Only label text changes;
+// no LVGL object is created or deleted here.
+void fillCodesRows() {
+  if (otpShownCount <= 0) return;
+  const int total = codesVisibleCount();
+  const int pages = total > 0 ? (total + kCodesPerPage - 1) / kCodesPerPage : 1;
+  if (codesPage >= pages) codesPage = pages - 1;
+  if (codesPage < 0) codesPage = 0;
+  char text[100];
+  for (int s = 0; s < otpShownCount; s++) {
+    lv_obj_t *row = otpRows[s];
+    if (!row) continue;
+    const FidokeyAccount *a = codesVisibleAt(codesPage * kCodesPerPage + s);
+    if (!a) {
+      otpRowIdx[s] = -1;
+      if (!lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+      continue;
+    }
+    if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN)) lv_obj_clear_flag(row, LV_OBJ_FLAG_HIDDEN);
+    otpRowIdx[s] = a->idx;
+    otpHeadingBuf(*a, text, sizeof(text));
+    setTextIfChanged(otpNameLabels[s], text);
+    setTextIfChanged(otpValueLabels[s], otpShown(*a));
+    const int remain = otpRemain(*a);
+    char cd[8];
+    if (remain < 0) snprintf(cd, sizeof(cd), "--");
+    else snprintf(cd, sizeof(cd), "%ds", remain);
+    setTextIfChanged(otpCountLabels[s], cd);
+  }
+  if (codesPagerLabel) {
+    if (total == 0) snprintf(text, sizeof(text), "0 accounts");
+    else {
+      const int first = codesPage * kCodesPerPage + 1;
+      int last = first + kCodesPerPage - 1;
+      if (last > total) last = total;
+      snprintf(text, sizeof(text), "%d-%d of %d", first, last, total);
+    }
+    setTextIfChanged(codesPagerLabel, text);
+  }
+  setEnabled(codesPrevBtn, codesPage > 0);
+  setEnabled(codesNextBtn, codesPage < pages - 1);
+  if (codesEmptyLabel) {
+    const bool show = total == 0;
+    setTextIfChanged(codesEmptyLabel, state.otpCount > 0 ? "Loading accounts from S3..."
+                                                         : "No accounts yet.");
+    if (show == lv_obj_has_flag(codesEmptyLabel, LV_OBJ_FLAG_HIDDEN)) {
+      if (show) lv_obj_clear_flag(codesEmptyLabel, LV_OBJ_FLAG_HIDDEN);
+      else lv_obj_add_flag(codesEmptyLabel, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
 }
 
 void refreshCodesLive() {
   if (page != Page::Codes) return;
-  if (codesNamesChanged() || codesBuiltConnected != state.connected) {
+  if (codesBuiltConnected != state.connected) {
     if (keyboardVisible() || touchActive()) return;
-    rememberCodesNames();
     renderPage();
     return;
   }
@@ -2167,92 +2592,67 @@ void refreshCodesLive() {
       !lv_obj_has_flag(otpDetailOverlay, LV_OBJ_FLAG_HIDDEN))
     fillOtpDetail();
 
-  int slot = 0;
-  for (size_t i = 0; i < state.accounts.size() && slot < otpShownCount; i++) {
-    if (state.accounts[i].name.isEmpty() && state.accounts[i].issuer.isEmpty() &&
-        state.accounts[i].account.isEmpty())
-      continue;
-    if (otpValueLabels[slot]) {
-      const char *otp = otpShown(state.accounts[i]);
-      if (strcmp(lv_label_get_text(otpValueLabels[slot]), otp) != 0)
-        lv_label_set_text(otpValueLabels[slot], otp);
-    }
-    if (otpCountLabels[slot]) {
-      char cd[8];
-      const int remain = otpRemain(state.accounts[i]);
-      if (remain < 0) snprintf(cd, sizeof(cd), "--");
-      else snprintf(cd, sizeof(cd), "%ds", remain);
-      if (strcmp(lv_label_get_text(otpCountLabels[slot]), cd) != 0)
-        lv_label_set_text(otpCountLabels[slot], cd);
-    }
-    slot++;
+  // New status frame (names/codes may have changed) or a 250 ms tick for the
+  // countdowns: update the visible rows in place.
+  static uint32_t lastSeenStatusMs = 0;
+  static uint32_t lastFillMs = 0;
+  const uint32_t now = millis();
+  if (state.lastStatusMs != lastSeenStatusMs || (uint32_t)(now - lastFillMs) >= 250) {
+    lastSeenStatusMs = state.lastStatusMs;
+    lastFillMs = now;
+    fillCodesRows();
   }
+  paintTypeFeedback();
 }
 
-void renderCodes() {
-  lv_obj_t *intro = makeCard(pageHost);
-  makeWrapped(intro, "Codes are computed on the S3. The secret stays on the controller. Tap an account to type its code over USB and see full details (never the secret).",
-              &lv_font_montserrat_12, kMuted);
+// Tap = type the code (LVGL only sends SHORT_CLICKED when the finger did not
+// scroll or long-press, so no app-level scroll flag is needed here); hold =
+// open the details / delete view.
+void onOtpRow(lv_event_t *event) {
+  const lv_event_code_t code = lv_event_get_code(event);
+  if (code != LV_EVENT_SHORT_CLICKED && code != LV_EVENT_LONG_PRESSED) return;
+  const int slot = static_cast<int>(reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+  Serial.printf("[CODES] row %s slot=%d idx=%d t=%lu\n",
+                code == LV_EVENT_SHORT_CLICKED ? "tap" : "hold", slot,
+                (slot >= 0 && slot < kCodesPerPage) ? otpRowIdx[slot] : -2,
+                static_cast<unsigned long>(millis()));
+  if (slot < 0 || slot >= kCodesPerPage || otpRowIdx[slot] < 0) return;
+  if (code == LV_EVENT_LONG_PRESSED) showOtpDetail(otpRowIdx[slot], false);
+  else beginTyping(otpRowIdx[slot]);
+}
 
-  lv_obj_t *opt = makeCard(pageHost);
-  lv_obj_t *enterRow = makeRow(opt);
-  makeLabel(enterRow, "Type Enter after the code", &lv_font_montserrat_12, kText);
-  enterSwitch = lv_switch_create(enterRow);
-  lv_obj_set_size(enterSwitch, 44, 22);
-  if (state.typeEnter) lv_obj_add_state(enterSwitch, LV_STATE_CHECKED);
-  else lv_obj_clear_state(enterSwitch, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(enterSwitch, onTypeEnter, LV_EVENT_VALUE_CHANGED, nullptr);
+void onCodesPrev(lv_event_t *) {
+  if (codesPage > 0) codesPage--;
+  confirmDeleteIdx = -1;
+  fillCodesRows();
+}
 
-  lv_obj_t *list = makeCard(pageHost);
-  makeWrapped(list, "Accounts", &lv_font_montserrat_14, kAccent);
-  otpShownCount = 0;
-  codesBuiltConnected = state.connected;
-  if (!state.connected) {
-    makeWrapped(list, "S3 offline - accounts and codes unavailable.", &lv_font_montserrat_12, kDanger);
-  } else if (state.otpCount == 0) {
-    makeWrapped(list, "No accounts yet.", &lv_font_montserrat_12, kMuted);
-  } else {
-    for (size_t i = 0; i < state.accounts.size(); i++) {
-      if (state.accounts[i].name.isEmpty() && state.accounts[i].issuer.isEmpty() &&
-          state.accounts[i].account.isEmpty()) continue;
-      if (otpShownCount >= kOtpSlots) break;
-      lv_obj_t *block = lv_obj_create(list);
-      lv_obj_set_width(block, LV_PCT(100));
-      lv_obj_set_height(block, LV_SIZE_CONTENT);
-      lv_obj_set_style_bg_opa(block, LV_OPA_TRANSP, 0);
-      lv_obj_set_style_border_width(block, 0, 0);
-      lv_obj_set_style_pad_all(block, 0, 0);
-      lv_obj_set_style_pad_row(block, 2, 0);
-      lv_obj_set_flex_flow(block, LV_FLEX_FLOW_COLUMN);
-      lv_obj_clear_flag(block, LV_OBJ_FLAG_SCROLLABLE);
-      lv_obj_add_flag(block, LV_OBJ_FLAG_CLICKABLE);
-      lv_obj_add_event_cb(block, onOtpAccount, LV_EVENT_CLICKED,
-                          reinterpret_cast<void *>(static_cast<intptr_t>(state.accounts[i].idx)));
-      const String heading = otpHeading(state.accounts[i]);
-      lv_obj_t *name = makeLabel(block, heading.c_str(), &lv_font_montserrat_12, kText);
-      lv_label_set_long_mode(name, LV_LABEL_LONG_WRAP);
-      lv_obj_set_width(name, LV_PCT(100));
-      lv_obj_set_style_max_height(name, 48, 0);
-      lv_obj_t *codeRow = makeRow(block);
-      otpValueLabels[otpShownCount] =
-          makeLabel(codeRow,
-                    otpShown(state.accounts[i]),
-                    &lv_font_montserrat_14, kAccent);
-      lv_obj_set_flex_grow(otpValueLabels[otpShownCount], 1);
-      otpCountLabels[otpShownCount] =
-          makeLabel(codeRow, "--", &lv_font_montserrat_12, kMuted);
-      makeAction(codeRow, "Del", 52, kDanger, onDeleteAccount,
-                 reinterpret_cast<void *>(static_cast<intptr_t>(state.accounts[i].idx)));
-      otpShownCount++;
-    }
-  }
-  if (state.connected && state.otpCount > 0 && otpShownCount == 0)
-    makeWrapped(list, "Loading accounts from S3...", &lv_font_montserrat_12, kMuted);
-  rememberCodesNames();
+void onCodesNext(lv_event_t *) {
+  codesPage++;   // clamped in fillCodesRows
+  confirmDeleteIdx = -1;
+  fillCodesRows();
+}
 
+void onCodesAddMode(lv_event_t *) {
+  codesAddMode = true;
+  hideOtpDetail();
+  renderPage();
+}
+
+void onCodesBack(lv_event_t *) {
+  codesAddMode = false;
+  hideKeyboard();
+  renderPage();
+}
+
+void renderCodesAdd() {
   lv_obj_t *form = makeCard(pageHost);
-  makeWrapped(form, "Add account", &lv_font_montserrat_14, kAccent);
+  if (!form) return;
+  lv_obj_t *head = makeRow(form);
+  makeLabel(head, "Add account", &lv_font_montserrat_14, kAccent);
+  makeAction(head, "Back", 70, kMuted, onCodesBack, nullptr);
   issuerBox = lv_textarea_create(form);
+  if (!issuerBox) return;
   lv_obj_set_width(issuerBox, LV_PCT(100));
   lv_obj_set_height(issuerBox, 36);
   lv_textarea_set_one_line(issuerBox, true);
@@ -2260,6 +2660,7 @@ void renderCodes() {
   lv_textarea_set_placeholder_text(issuerBox, "Issuer (optional)");
   attachTextInput(issuerBox);
   nameBox = lv_textarea_create(form);
+  if (!nameBox) return;
   lv_obj_set_width(nameBox, LV_PCT(100));
   lv_obj_set_height(nameBox, 36);
   lv_textarea_set_one_line(nameBox, true);
@@ -2267,6 +2668,7 @@ void renderCodes() {
   lv_textarea_set_placeholder_text(nameBox, "Account name");
   attachTextInput(nameBox);
   secretBox = lv_textarea_create(form);
+  if (!secretBox) return;
   lv_obj_set_width(secretBox, LV_PCT(100));
   lv_obj_set_height(secretBox, 36);
   lv_textarea_set_one_line(secretBox, true);
@@ -2276,10 +2678,105 @@ void renderCodes() {
   lv_obj_t *kindRow = makeRow(form);
   makeLabel(kindRow, "HOTP", &lv_font_montserrat_12, kMuted);
   kindSwitch = lv_switch_create(kindRow);
-  lv_obj_set_size(kindSwitch, 44, 22);
+  if (kindSwitch) lv_obj_set_size(kindSwitch, 44, 22);
   makeWrapped(form, "6 digits / 30 s TOTP (or HOTP if the switch is on).",
               &lv_font_montserrat_12, kMuted);
   makeAction(form, "Add", 100, kOk, onAddAccount, nullptr);
+}
+
+void renderCodes() {
+  otpShownCount = 0;
+  for (int s = 0; s < kCodesPerPage; s++) otpRowIdx[s] = -1;
+  codesBuiltConnected = state.connected;
+  if (codesAddMode) {
+    renderCodesAdd();
+    return;
+  }
+
+  lv_obj_t *list = makeCard(pageHost);
+  if (!list) return;
+  lv_obj_set_style_pad_row(list, 2, 0);
+  lv_obj_t *head = makeRow(list);
+  makeLabel(head, "Accounts", &lv_font_montserrat_14, kAccent);
+  makeAction(head, "+ Add", 70, kOk, onCodesAddMode, nullptr);
+  makeWrapped(list, "Tap an account to type its code on the PC  -  hold for details",
+              &lv_font_montserrat_12, kMuted);
+
+  if (!state.connected) {
+    makeWrapped(list, "S3 offline - accounts and codes unavailable.", &lv_font_montserrat_12, kDanger);
+  } else if (!codesHeapOk()) {
+    // Degrade instead of crashing: never start building rows without headroom.
+    makeWrapped(list, "Low memory - code list paused. It retries when you reopen Codes.",
+                &lv_font_montserrat_12, kDanger);
+    logHeap("codes-lowmem");
+  } else {
+    codesEmptyLabel = makeWrapped(list, "", &lv_font_montserrat_12, kMuted);
+    if (codesEmptyLabel) lv_obj_add_flag(codesEmptyLabel, LV_OBJ_FLAG_HIDDEN);
+    for (int s = 0; s < kCodesPerPage; s++) {
+      lv_obj_t *row = lv_obj_create(list);
+      if (!row) break;
+      lv_obj_set_size(row, LV_PCT(100), 40);
+      lv_obj_set_style_bg_color(row, kRowBg, 0);
+      lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+      lv_obj_set_style_bg_color(row, kRowPress, LV_STATE_PRESSED);
+      lv_obj_set_style_radius(row, 6, 0);
+      lv_obj_set_style_shadow_width(row, 0, 0);
+      lv_obj_set_style_border_width(row, 1, 0);
+      lv_obj_set_style_border_color(row, lv_color_hex(0x33445F), 0);
+      lv_obj_set_style_border_color(row, kAccent, LV_STATE_PRESSED);
+      lv_obj_set_style_pad_hor(row, 8, 0);
+      lv_obj_set_style_pad_ver(row, 0, 0);
+      lv_obj_set_style_pad_column(row, 6, 0);
+      lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+      lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+      lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+      lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+      lv_obj_add_event_cb(row, onOtpRow, LV_EVENT_ALL,
+                          reinterpret_cast<void *>(static_cast<intptr_t>(s)));
+      lv_obj_t *name = makeLabel(row, "", &lv_font_montserrat_12, kText);
+      lv_obj_t *code = makeLabel(row, "------", &lv_font_montserrat_14, kAccent);
+      lv_obj_t *count = makeLabel(row, "--", &lv_font_montserrat_12, kMuted);
+      lv_obj_t *hint = makeLabel(row, LV_SYMBOL_KEYBOARD " " LV_SYMBOL_RIGHT, &lv_font_montserrat_12, kAccent);
+      if (!name || !code || !count || !hint) {
+        lv_obj_del(row);
+        break;
+      }
+      lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+      lv_obj_set_width(name, 10);
+      lv_obj_set_flex_grow(name, 1);
+      lv_obj_set_width(count, 34);
+      lv_obj_set_style_text_align(count, LV_TEXT_ALIGN_RIGHT, 0);
+      lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+      otpRows[s] = row;
+      otpNameLabels[s] = name;
+      otpValueLabels[s] = code;
+      otpCountLabels[s] = count;
+      otpHintLabels[s] = hint;
+      lv_obj_set_width(hint, 62);
+      lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_RIGHT, 0);
+      otpShownCount = s + 1;
+    }
+    lv_obj_t *pager = makeRow(list);
+    if (pager) {
+      codesPrevBtn = makeAction(pager, LV_SYMBOL_LEFT, 56, kAccent, onCodesPrev, nullptr);
+      codesPagerLabel = makeLabel(pager, "", &lv_font_montserrat_12, kText);
+      codesNextBtn = makeAction(pager, LV_SYMBOL_RIGHT, 56, kAccent, onCodesNext, nullptr);
+    }
+    fillCodesRows();
+  }
+
+  lv_obj_t *opt = makeCard(pageHost);
+  lv_obj_t *enterRow = makeRow(opt);
+  makeLabel(enterRow, "Type Enter after the code", &lv_font_montserrat_12, kText);
+  enterSwitch = enterRow ? lv_switch_create(enterRow) : nullptr;
+  if (enterSwitch) {
+    lv_obj_set_size(enterSwitch, 44, 22);
+    if (state.typeEnter) lv_obj_add_state(enterSwitch, LV_STATE_CHECKED);
+    else lv_obj_clear_state(enterSwitch, LV_STATE_CHECKED);
+    lv_obj_add_event_cb(enterSwitch, onTypeEnter, LV_EVENT_VALUE_CHANGED, nullptr);
+  }
+  makeWrapped(opt, "Codes are computed on the S3 and typed over USB, or over Bluetooth when USB is not plugged in. The secret never leaves the S3.",
+              &lv_font_montserrat_12, kMuted);
 }
 
 
@@ -2316,7 +2813,6 @@ void onChangePin(lv_event_t *) {
   for (unsigned i = 0; i < oldStr.length(); ++i) oldStr.setCharAt(i, '\0');
   for (unsigned i = 0; i < newPin.length(); ++i) newPin.setCharAt(i, '\0');
   if (sent) {
-    showToast("Sending PIN change...", false);
     clearPinBoxes();
     hideKeyboard();
     displayRefresh();
@@ -2338,7 +2834,6 @@ void onSetPin(lv_event_t *) {
   const bool sent = displaySetPin(newPin);
   for (unsigned i = 0; i < newPin.length(); ++i) newPin.setCharAt(i, '\0');
   if (sent) {
-    showToast("Setting PIN...", false);
     clearPinBoxes();
     hideKeyboard();
     displayRefresh();
@@ -2348,14 +2843,16 @@ void onSetPin(lv_event_t *) {
 }
 
 lv_obj_t *makePinBox(lv_obj_t *parent, const char *placeholder) {
-  lv_obj_t *box = lv_textarea_create(parent);
-  lv_obj_set_width(box, LV_PCT(100));
+  lv_obj_t *row = makeRow(parent);   // field + eye button
+  lv_obj_t *box = lv_textarea_create(row ? row : parent);
+  lv_obj_set_flex_grow(box, 1);
   lv_obj_set_height(box, 36);
   lv_textarea_set_password_mode(box, true);
   lv_textarea_set_one_line(box, true);
   lv_textarea_set_max_length(box, 64);
   lv_textarea_set_placeholder_text(box, placeholder);
   attachTextInput(box);
+  addEyeToggle(box);
   return box;
 }
 
@@ -2403,6 +2900,7 @@ void renderPage() {
   const uint32_t t0 = micros();
   uiBusy = true;
   disarmKeyboard();
+  hideAllPasswordFields();
   clearHost();
   switch (page) {
     case Page::Home: renderHome(); break;
@@ -2424,7 +2922,7 @@ void updateStatusBar() {
     char clock[16];
     formatClock(clock, sizeof(clock));
     if (strcmp(lv_label_get_text(clockLabel), clock) != 0)
-      lv_label_set_text(clockLabel, clock);
+      setTextIfChanged(clockLabel, clock);
   }
   // Battery: unknown while the link is down, hidden when the S3 never
   // reports a battery, "N/A" when it reports one without a usable reading.
@@ -2437,7 +2935,7 @@ void updateStatusBar() {
     if (!state.connected) snprintf(text, sizeof(text), "--%%");
     else if (!batKnown) snprintf(text, sizeof(text), "N/A");
     else snprintf(text, sizeof(text), "%d%%", state.batteryPercent);
-    if (strcmp(lv_label_get_text(batLabel), text) != 0) lv_label_set_text(batLabel, text);
+    if (strcmp(lv_label_get_text(batLabel), text) != 0) setTextIfChanged(batLabel, text);
   }
   if (batIcon) {
     setFormVisible(batIcon, !batHidden);
@@ -2449,20 +2947,20 @@ void updateStatusBar() {
       else if (state.batteryPercent >= 20) icon = LV_SYMBOL_BATTERY_2;
       else if (state.batteryPercent >= 5) icon = LV_SYMBOL_BATTERY_1;
     }
-    if (strcmp(lv_label_get_text(batIcon), icon) != 0) lv_label_set_text(batIcon, icon);
-    lv_obj_set_style_text_color(batIcon, batKnown ? kText : kMuted, 0);
+    if (strcmp(lv_label_get_text(batIcon), icon) != 0) setTextIfChanged(batIcon, icon);
+    setColorIfChanged(batIcon, batKnown ? kText : kMuted);
   }
   const LinkLight wifi1 = s3WifiLight();
   const LinkLight wifi2 = dspWifiLight();
   const LinkLight ble1 = s3BleLight();
   const LinkLight ble2 = dspBleLight();
-  if (wifiIcon) lv_obj_set_style_text_color(wifiIcon, linkColor(bestLight(wifi1, wifi2)), 0);
-  if (bleIcon) lv_obj_set_style_text_color(bleIcon, linkColor(bestLight(ble1, ble2)), 0);
+  if (wifiIcon) setColorIfChanged(wifiIcon, linkColor(bestLight(wifi1, wifi2)));
+  if (bleIcon) setColorIfChanged(bleIcon, linkColor(bestLight(ble1, ble2)));
   const lv_color_t uartColor = state.connected ? kOk : (state.linkLost ? kDanger : kMuted);
   if (uartIcon) {
     const char *uartText = state.connected ? "UART" : (state.linkLost ? "S3 OFF" : "S3 ...");
-    if (strcmp(lv_label_get_text(uartIcon), uartText) != 0) lv_label_set_text(uartIcon, uartText);
-    lv_obj_set_style_text_color(uartIcon, uartColor, 0);
+    if (strcmp(lv_label_get_text(uartIcon), uartText) != 0) setTextIfChanged(uartIcon, uartText);
+    setColorIfChanged(uartIcon, uartColor);
   }
   if (offlineBanner) {
     if (state.connected) {
@@ -2470,38 +2968,38 @@ void updateStatusBar() {
     } else {
       const char *msg = state.linkLost ? "S3 OFFLINE - link lost, waiting for controller"
                                        : "Waiting for S3 controller...";
-      if (strcmp(lv_label_get_text(offlineBanner), msg) != 0) lv_label_set_text(offlineBanner, msg);
-      lv_obj_set_style_text_color(offlineBanner, state.linkLost ? kDanger : kWarn, 0);
+      if (strcmp(lv_label_get_text(offlineBanner), msg) != 0) setTextIfChanged(offlineBanner, msg);
+      setColorIfChanged(offlineBanner, state.linkLost ? kDanger : kWarn);
       if (lv_obj_has_flag(offlineBanner, LV_OBJ_FLAG_HIDDEN)) lv_obj_clear_flag(offlineBanner, LV_OBJ_FLAG_HIDDEN);
     }
   }
-  if (shadeUartIcon) lv_obj_set_style_text_color(shadeUartIcon, uartColor, 0);
+  if (shadeUartIcon) setColorIfChanged(shadeUartIcon, uartColor);
   if (shadeUartLabel)
-    lv_label_set_text(shadeUartLabel, state.connected ? "S3 UART  connected" : "S3 UART  offline");
+    setTextIfChanged(shadeUartLabel, state.connected ? "S3 UART  connected" : "S3 UART  offline");
   setBadgeLight(wifiBadge1, "1", wifi1);
   setBadgeLight(wifiBadge2, "2", wifi2);
   setBadgeLight(bleBadge1, "1", ble1);
   setBadgeLight(bleBadge2, "2", ble2);
-  if (wifiBadge) lv_label_set_text(wifiBadge, "");
+  if (wifiBadge) setTextIfChanged(wifiBadge, "");
   if (bleConnCount) {
     if (state.connected && state.bleEnabled && state.bleCount >= 2) {
-      lv_label_set_text(bleConnCount, "2");
-      lv_obj_set_style_text_color(bleConnCount, kOk, 0);
-      lv_obj_clear_flag(bleConnCount, LV_OBJ_FLAG_HIDDEN);
+      setTextIfChanged(bleConnCount, "2");
+      setColorIfChanged(bleConnCount, kOk);
+      setFormVisible(bleConnCount, true);
     } else {
-      lv_label_set_text(bleConnCount, "");
-      lv_obj_add_flag(bleConnCount, LV_OBJ_FLAG_HIDDEN);
+      setTextIfChanged(bleConnCount, "");
+      setFormVisible(bleConnCount, false);
     }
   }
-  if (bleBadge) lv_label_set_text(bleBadge, "");
-  if (shadeWifiLabel) lv_obj_set_style_text_color(shadeWifiLabel, linkColor(wifi1), 0);
+  if (bleBadge) setTextIfChanged(bleBadge, "");
+  if (shadeWifiLabel) setColorIfChanged(shadeWifiLabel, linkColor(wifi1));
   if (shadeBleLabel) {
-    lv_obj_set_style_text_color(shadeBleLabel, linkColor(ble1), 0);
-    if (state.connected && state.bleCount >= 2) lv_label_set_text(shadeBleLabel, "S3 Bluetooth  1  (2)");
-    else lv_label_set_text(shadeBleLabel, "S3 Bluetooth  1");
+    setColorIfChanged(shadeBleLabel, linkColor(ble1));
+    if (state.connected && state.bleCount >= 2) setTextIfChanged(shadeBleLabel, "S3 Bluetooth  1  (2)");
+    else setTextIfChanged(shadeBleLabel, "S3 Bluetooth  1");
   }
-  if (shadeDspWifiLabel) lv_obj_set_style_text_color(shadeDspWifiLabel, linkColor(wifi2), 0);
-  if (shadeDspBleLabel) lv_obj_set_style_text_color(shadeDspBleLabel, linkColor(ble2), 0);
+  if (shadeDspWifiLabel) setColorIfChanged(shadeDspWifiLabel, linkColor(wifi2));
+  if (shadeDspBleLabel) setColorIfChanged(shadeDspBleLabel, linkColor(ble2));
 }
 
 uint32_t signatureOf() {
@@ -2758,6 +3256,8 @@ void refreshLiveStatus() {
   updateStatusBar();
   refreshHomeStatus();
   refreshNetworkDetails();
+  updateLockOverlay();
+  updateTypeFeedback();
   updateFidoRequestOverlay();
   syncRadioSwitches();
   if (dspStatusLabel && strcmp(lv_label_get_text(dspStatusLabel), dsp.status.c_str()) != 0)
@@ -2808,8 +3308,10 @@ void createOtpDetailOverlay(lv_obj_t *root) {
   otpDetailCode = makeLabel(card, "------", &lv_font_montserrat_14, kAccent);
   otpDetailCount = makeLabel(card, "--", &lv_font_montserrat_12, kMuted);
   makeLabel(card, "The secret stays on the S3.", &lv_font_montserrat_12, kMuted);
+  otpDetailStatus = makeLabel(card, "Press Type to send the code to the PC", &lv_font_montserrat_12, kMuted);
   lv_obj_t *btns = makeRow(card);
   makeAction(btns, "Type", 90, kOk, onTypeOtpDetail, nullptr);
+  makeAction(btns, "Delete", 90, kDanger, onDeleteOtpDetail, nullptr);
   makeAction(btns, "Close", 90, kMuted, onCloseOtpDetail, nullptr);
 }
 
@@ -2932,6 +3434,41 @@ void FidokeyUi::begin() {
   lv_obj_t *resetHint = makeWrapped(resetCard, "Tap to dismiss", &lv_font_montserrat_12, kMuted);
   lv_obj_set_style_text_align(resetHint, LV_TEXT_ALIGN_CENTER, 0);
 
+  otaOverlay = lv_obj_create(lv_layer_top());
+  lv_obj_set_pos(otaOverlay, 0, 0);
+  lv_obj_set_size(otaOverlay, kWidth, kHeight);
+  lv_obj_set_style_bg_color(otaOverlay, kBg, 0);
+  lv_obj_set_style_bg_opa(otaOverlay, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(otaOverlay, 0, 0);
+  lv_obj_set_style_radius(otaOverlay, 0, 0);
+  lv_obj_clear_flag(otaOverlay, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(otaOverlay, LV_OBJ_FLAG_HIDDEN);
+  {
+    lv_obj_t *otaTitle = lv_label_create(otaOverlay);
+    lv_obj_set_style_text_font(otaTitle, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(otaTitle, kText, 0);
+    lv_label_set_text(otaTitle, "Firmware update");
+    lv_obj_align(otaTitle, LV_ALIGN_CENTER, 0, -80);
+    otaBar = lv_bar_create(otaOverlay);
+    lv_obj_set_size(otaBar, 360, 22);
+    lv_bar_set_range(otaBar, 0, 100);
+    lv_bar_set_value(otaBar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(otaBar, kRowBg, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(otaBar, kAccent, LV_PART_INDICATOR);
+    lv_obj_align(otaBar, LV_ALIGN_CENTER, 0, -20);
+    otaPctLabel = lv_label_create(otaOverlay);
+    lv_obj_set_style_text_font(otaPctLabel, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(otaPctLabel, kAccent, 0);
+    lv_label_set_text(otaPctLabel, "0%");
+    lv_obj_align(otaPctLabel, LV_ALIGN_CENTER, 0, 30);
+    otaHint = lv_label_create(otaOverlay);
+    lv_obj_set_style_text_font(otaHint, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(otaHint, kMuted, 0);
+    lv_obj_set_style_text_align(otaHint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(otaHint, "Installing firmware…\nPlease do not disconnect power.");
+    lv_obj_align(otaHint, LV_ALIGN_CENTER, 0, 90);
+  }
+
   cdOverlay = lv_obj_create(root);
   lv_obj_set_pos(cdOverlay, 0, 0);
   lv_obj_set_size(cdOverlay, kWidth, kHeight);
@@ -3017,6 +3554,42 @@ void FidokeyUi::begin() {
   lv_obj_t *fidoBtns = makeRow(fidoCard);
   makeAction(fidoBtns, "Reject", 140, kDanger, onReject, nullptr);
   makeAction(fidoBtns, "Approve", 140, kOk, onApprove, nullptr);
+
+  // Boot unlock lock screen: card in the top 180 px, keyboard below it.
+  lockOverlay = lv_obj_create(root);
+  lv_obj_set_pos(lockOverlay, 0, 0);
+  lv_obj_set_size(lockOverlay, kWidth, kHeight);
+  lv_obj_set_style_bg_color(lockOverlay, kBg, 0);
+  lv_obj_set_style_bg_opa(lockOverlay, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(lockOverlay, 0, 0);
+  lv_obj_set_style_radius(lockOverlay, 0, 0);
+  lv_obj_set_style_pad_all(lockOverlay, 0, 0);
+  lv_obj_clear_flag(lockOverlay, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_clear_flag(lockOverlay, LV_OBJ_FLAG_CLICKABLE);
+  {
+    lv_obj_t *card = lv_obj_create(lockOverlay);
+    lv_obj_set_size(card, kWidth - 16, kHeight - kKbH - 12);
+    lv_obj_set_pos(card, 8, 6);
+    lv_obj_set_style_bg_color(card, kCard, 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, 0, 0);
+    lv_obj_set_style_radius(card, 8, 0);
+    lv_obj_set_style_pad_all(card, 10, 0);
+    lv_obj_set_style_pad_row(card, 6, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    makeWrapped(card, LV_SYMBOL_EYE_CLOSE " FIDO key locked", &lv_font_montserrat_16, kAccent);
+    lockInfo = makeWrapped(card, "Enter your FIDO PIN to unlock.", &lv_font_montserrat_12, kText);
+    lockBox = makePasswordBox(card, "FIDO PIN");
+    if (lockBox) {
+      lv_textarea_set_max_length(lockBox, 63);
+      lv_obj_add_event_cb(lockBox, onLockUnlock, LV_EVENT_READY, nullptr);
+    }
+    lv_obj_t *row = makeRow(card);
+    lockMsg = makeLabel(row, "", &lv_font_montserrat_12, kMuted);
+    makeAction(row, LV_SYMBOL_OK " Unlock", 130, kOk, onLockUnlock, nullptr);
+  }
 
   scrim = lv_obj_create(root);
   lv_obj_set_pos(scrim, 0, kStatusH);
@@ -3106,6 +3679,8 @@ void FidokeyUi::begin() {
   logHeap("ui-begin");
 }
 
+void FidokeyUi::onSleep() { hideAllPasswordFields(); }
+
 void FidokeyUi::loop(const FidokeyState &next) {
   if (state.lastStatusMs != next.lastStatusMs ||
       state.connected != next.connected ||
@@ -3123,6 +3698,7 @@ void FidokeyUi::loop(const FidokeyState &next) {
     toastUntil = 0;
   }
   updateCountdownOverlay();
+  updateOtaOverlay();
   if (state.resetComplete) showResetCompleteBanner();
   if (page == Page::Settings && state.connected && builtPinCustom >= 0 &&
       builtPinCustom != (state.pinCustom ? 1 : 0) && !keyboardVisible() &&
@@ -3131,7 +3707,15 @@ void FidokeyUi::loop(const FidokeyState &next) {
   }
   if (resetUntil && (int32_t)(now - resetUntil) >= 0) hideResetCompleteBanner();
   if (!state.notice.isEmpty()) {
-    showToast(state.notice.c_str(), state.noticeErr);
+    if (lockScreenWanted() && lockOverlay &&
+        !lv_obj_has_flag(lockOverlay, LV_OBJ_FLAG_HIDDEN)) {
+      lockBusyUntil = 0;  // unlock result arrived
+      setLockMsg(state.notice.c_str(), state.noticeErr ? kDanger : kOk);
+      showKeyboard(lockBox);
+    } else {
+      showToast(state.notice.c_str(), state.noticeErr);
+    }
+    handleTypeNotice(state.notice.c_str(), state.noticeErr);
     state.notice.clear();
   }
 
@@ -3150,3 +3734,24 @@ void FidokeyUi::loop(const FidokeyState &next) {
 void FidokeyUi::showResetComplete() {
   showResetCompleteBanner();
 }
+
+#ifdef FK_TEST_SIM
+// Test build only: switch page from the serial console (P 0..4), timing how
+// long it takes until the code rows are usable.
+void uiSimPage(int p) {
+  page = static_cast<Page>(p);
+  const uint32_t t0 = millis();
+  renderPage();
+  if (page == Page::Codes) displayRefresh();
+  lv_obj_update_layout(lv_scr_act());
+  for (int i = 0; i < kCodesPerPage; i++) {
+    if (!otpRows[i]) continue;
+    lv_area_t ar;
+    lv_obj_get_coords(otpRows[i], &ar);
+    Serial.printf("[SIM] row%d %d %d %d %d hidden=%d\n", i, ar.x1, ar.y1, ar.x2, ar.y2,
+                  lv_obj_has_flag(otpRows[i], LV_OBJ_FLAG_HIDDEN) ? 1 : 0);
+  }
+  Serial.printf("[SIM] page %d open, render %lu ms, at %lu\n", p,
+                static_cast<unsigned long>(millis() - t0), static_cast<unsigned long>(millis()));
+}
+#endif

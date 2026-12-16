@@ -29,6 +29,13 @@ menu "Fidokey / FIDO2 lab - board"
         help
             Typical TTP223 modules output HIGH when touched (default).
             Disable if your module is active LOW.
+
+    config FIDOKEY_KBD_TRACE_LOG
+        bool "Log keyboard typing trace (kbdtrace tag)"
+        default n
+        help
+            Debug only. Logs USB/BLE keyboard state per typed key (counts and
+            states, never key codes). The on-screen result toast is unchanged.
 endmenu
 
 menu "Fidokey PN532 (Phase 2 bring-up)"

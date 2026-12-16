@@ -1,4 +1,7 @@
 #include "web_admin.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "mbedtls/platform_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,15 +14,42 @@
 #include "ble_ctrl.h"
 #include "esp_http_server.h"
 #include "esp_https_server.h"
+#include "fk_secure.h"
 #include "esp_log.h"
+#include "lwip/sockets.h"
 #include "fido_pin.h"
 #include "net_mgr.h"
 #include "totp.h"
 #include "otp_kbd.h"
+#include "ota_update.h"
+#include "fido_crypto.h"
+#include "uart_link.h"
 
 static const char *TAG = "web";
 static httpd_handle_t s_srv;
 static httpd_handle_t s_srv_ssl;
+
+/* TCP_NODELAY: esp_http_server writes each response header piece separately; with
+ * Nagle + the browser's delayed ACK that costs ~40 ms per piece. */
+static void sock_nodelay(int fd) {
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+/* HTTP server: runs for every newly accepted connection. */
+static esp_err_t http_open_nodelay(httpd_handle_t hd, int sockfd) {
+    (void)hd;
+    sock_nodelay(sockfd);
+    return ESP_OK;
+}
+
+/* HTTPS server: httpd_ssl_start() installs its own open_fn (TLS handshake) and
+ * overwrites any we set, so set the option per request on the underlying socket.
+ * Cheap, and done before the first response byte is written. */
+static inline void req_nodelay(httpd_req_t *req) {
+    int fd = httpd_req_to_sockfd(req);
+    if (fd >= 0) sock_nodelay(fd);
+}
 
 extern const uint8_t web_admin_html_gz_start[] asm("_binary_web_admin_html_gz_start");
 extern const uint8_t web_admin_html_gz_end[] asm("_binary_web_admin_html_gz_end");
@@ -29,10 +59,7 @@ extern const uint8_t zxing_reader_js_gz_start[] asm("_binary_zxing_reader_js_gz_
 extern const uint8_t zxing_reader_js_gz_end[] asm("_binary_zxing_reader_js_gz_end");
 extern const uint8_t zxing_reader_wasm_gz_start[] asm("_binary_zxing_reader_wasm_gz_start");
 extern const uint8_t zxing_reader_wasm_gz_end[] asm("_binary_zxing_reader_wasm_gz_end");
-extern const unsigned char servercert_pem_start[] asm("_binary_servercert_pem_start");
-extern const unsigned char servercert_pem_end[] asm("_binary_servercert_pem_end");
-extern const unsigned char prvtkey_pem_start[] asm("_binary_prvtkey_pem_start");
-extern const unsigned char prvtkey_pem_end[] asm("_binary_prvtkey_pem_end");
+/* TLS certificate/key: fk_tls_get() (defaults blob key + embedded cert, or a device key). */
 
 static bool extract_sid(httpd_req_t *req, char *sid, size_t sid_len) {
     size_t len = httpd_req_get_hdr_value_len(req, "Cookie") + 1;
@@ -61,6 +88,7 @@ static bool extract_sid(httpd_req_t *req, char *sid, size_t sid_len) {
 
 static bool require_auth(httpd_req_t *req) {
     char sid[40];
+    req_nodelay(req);
     if (!extract_sid(req, sid, sizeof(sid)) || !admin_session_valid(sid)) {
         httpd_resp_set_status(req, "401 Unauthorized");
         httpd_resp_set_type(req, "application/json");
@@ -72,6 +100,7 @@ static bool require_auth(httpd_req_t *req) {
 }
 
 static esp_err_t send_json(httpd_req_t *req, const char *json) {
+    req_nodelay(req);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, json);
@@ -139,7 +168,7 @@ static bool json_int(const char *body, const char *key, long long *out) {
 }
 
 static void apply_httpd_tuning(httpd_config_t *cfg) {
-    cfg->max_uri_handlers = 32;
+    cfg->max_uri_handlers = 36;
     cfg->lru_purge_enable = true;
     /* ESP-IDF caps this at 9 on this config (3 used internally). 7 is the proven default. */
     cfg->max_open_sockets = 7;
@@ -153,6 +182,7 @@ static void apply_httpd_tuning(httpd_config_t *cfg) {
 
 static esp_err_t send_gzip(httpd_req_t *req, const char *type, const char *cache,
                            const uint8_t *start, const uint8_t *end) {
+    req_nodelay(req);
     const size_t len = (size_t)(end - start);
     char etag[32];
     snprintf(etag, sizeof(etag), "\"%zu\"", len);
@@ -210,15 +240,54 @@ static esp_err_t zxing_wasm_get(httpd_req_t *req) {
                      zxing_reader_wasm_gz_start, zxing_reader_wasm_gz_end);
 }
 
+/* SUR-63: brute-force throttle for the admin login (shared by HTTP/HTTPS).
+ * After 5 consecutive failures the login is refused for 30 s, doubling up to
+ * 15 min; a successful login resets it. */
+static portMUX_TYPE s_login_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_login_fails;
+static int64_t s_login_block_until_us;
+
+static bool login_blocked(void) {
+    taskENTER_CRITICAL(&s_login_mux);
+    bool b = esp_timer_get_time() < s_login_block_until_us;
+    taskEXIT_CRITICAL(&s_login_mux);
+    return b;
+}
+
+static void login_result(bool ok) {
+    taskENTER_CRITICAL(&s_login_mux);
+    if (ok) {
+        s_login_fails = 0;
+        s_login_block_until_us = 0;
+    } else if (++s_login_fails >= 5) {
+        uint32_t shift = s_login_fails - 5;
+        if (shift > 5) shift = 5;
+        int64_t secs = 30LL << shift;            /* 30 s .. 16 min */
+        if (secs > 900) secs = 900;
+        s_login_block_until_us = esp_timer_get_time() + secs * 1000000LL;
+    }
+    taskEXIT_CRITICAL(&s_login_mux);
+}
+
 static esp_err_t api_login(httpd_req_t *req) {
+    if (login_blocked()) {
+        ESP_LOGW(TAG, "admin login refused: too many failed attempts");
+        return send_json(req, "{\"ok\":false,\"error\":\"too many attempts, wait and retry\"}");
+    }
     char body[256];
     if (read_body(req, body, sizeof(body)) != ESP_OK)
         return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
     char user[32] = {0}, pass[80] = {0};
     json_str(body, "user", user, sizeof(user));
     json_str(body, "pass", pass, sizeof(pass));
-    if (!admin_check_login(user, pass))
+    const bool login_ok = admin_check_login(user, pass);
+    mbedtls_platform_zeroize(body, sizeof(body));
+    mbedtls_platform_zeroize(pass, sizeof(pass));
+    login_result(login_ok);
+    if (!login_ok) {
+        ESP_LOGW(TAG, "admin login failed (%u in a row)", (unsigned)s_login_fails);
         return send_json(req, "{\"ok\":false,\"error\":\"bad credentials\"}");
+    }
     char sid[40];
     if (!admin_session_create(sid, sizeof(sid)))
         return send_json(req, "{\"ok\":false,\"error\":\"session\"}");
@@ -285,6 +354,9 @@ static esp_err_t api_admin_pass(httpd_req_t *req) {
     json_str(body, "old", oldp, sizeof(oldp));
     json_str(body, "pass", newp, sizeof(newp));
     esp_err_t e = admin_change_password(oldp, newp);
+    mbedtls_platform_zeroize(body, sizeof(body));
+    mbedtls_platform_zeroize(oldp, sizeof(oldp));
+    mbedtls_platform_zeroize(newp, sizeof(newp));
     if (e == ESP_ERR_INVALID_STATE) return send_json(req, "{\"ok\":false,\"error\":\"wrong current password\"}");
     if (e == ESP_ERR_INVALID_ARG) return send_json(req, "{\"ok\":false,\"error\":\"password 4-64 chars\"}");
     if (e != ESP_OK) return send_json(req, "{\"ok\":false,\"error\":\"fail\"}");
@@ -313,7 +385,7 @@ static esp_err_t api_wifi_scan(httpd_req_t *req) {
         ssid[j] = 0;
         off += snprintf(buf + off, 2048 - off, "%s{\"ssid\":\"%s\",\"rssi\":%d,\"auth\":%u}",
                         i ? "," : "", ssid, (int)aps[i].rssi, (unsigned)aps[i].authmode);
-        if (off > 1900) break;
+        if (off > 1900 || off >= 2048) break;
     }
     snprintf(buf + off, 2048 - off, "]}");
     esp_err_t r = send_json(req, buf);
@@ -465,6 +537,8 @@ static esp_err_t api_pin_set(httpd_req_t *req) {
     char pin[80] = {0};
     json_str(body, "pin", pin, sizeof(pin));
     esp_err_t e = fp_lab_set_pin(pin);
+    mbedtls_platform_zeroize(body, sizeof(body));
+    mbedtls_platform_zeroize(pin, sizeof(pin));
     if (e == ESP_ERR_INVALID_STATE) return send_json(req, "{\"ok\":false,\"error\":\"PIN already set\"}");
     if (e == ESP_ERR_INVALID_ARG) return send_json(req, "{\"ok\":false,\"error\":\"PIN must be >=12 UTF-8 chars\"}");
     return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"fail\"}");
@@ -479,6 +553,9 @@ static esp_err_t api_pin_change(httpd_req_t *req) {
     json_str(body, "old", oldp, sizeof(oldp));
     json_str(body, "pin", pin, sizeof(pin));
     esp_err_t e = fp_lab_change_pin(oldp, pin);
+    mbedtls_platform_zeroize(body, sizeof(body));
+    mbedtls_platform_zeroize(oldp, sizeof(oldp));
+    mbedtls_platform_zeroize(pin, sizeof(pin));
     if (e == ESP_OK) fp_lab_custom_set(true);
     if (e == ESP_ERR_INVALID_ARG) return send_json(req, "{\"ok\":false,\"error\":\"policy or wrong PIN\"}");
     return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"fail\"}");
@@ -507,7 +584,7 @@ static void json_esc(const char *in, char *out, size_t n) {
 
 static esp_err_t api_otp_list(httpd_req_t *req) {
     if (!require_auth(req)) return ESP_OK;
-    const size_t cap = 8192;
+    const size_t cap = 40960; /* 70 accounts with long labels (SUR-65) */
     char *buf = malloc(cap);
     if (!buf) return send_json(req, "{\"ok\":false}");
     size_t off = 0;
@@ -515,7 +592,7 @@ static esp_err_t api_otp_list(httpd_req_t *req) {
     int64_t now = totp_time_unix();
     off += snprintf(buf + off, cap - off,
                     "{\"ok\":true,\"max\":%d,\"type_enter\":%s,\"accounts\":[",
-                    TOTP_MAX_ACCOUNTS, otp_kbd_enter_enabled() ? "true" : "false");
+                    totp_store_max(), otp_kbd_enter_enabled() ? "true" : "false");
     for (int i = 0; i < TOTP_MAX_ACCOUNTS; i++) {
         totp_account_t a;
         totp_label_t lbl;
@@ -566,7 +643,7 @@ static esp_err_t api_otp_list(httpd_req_t *req) {
 
 static esp_err_t api_otp_add(httpd_req_t *req) {
     if (!require_auth(req)) return ESP_OK;
-    char body[512];
+    char body[1024]; /* long UTF-8 issuer/account labels from migration imports */
     if (read_body(req, body, sizeof(body)) != ESP_OK)
         return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
     char kind[8] = {0}, name[48] = {0}, secret[128] = {0};
@@ -586,7 +663,12 @@ static esp_err_t api_otp_add(httpd_req_t *req) {
                                     (uint8_t)(digits ? digits : 6),
                                     (uint16_t)period, (uint64_t)ctr);
     memset(secret, 0, sizeof(secret));
-    return send_json(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"add failed\"}");
+    memset(body, 0, sizeof(body));
+    if (e == ESP_OK) return send_json(req, "{\"ok\":true}");
+    if (e == ESP_ERR_NO_MEM) return send_json(req, "{\"ok\":false,\"error\":\"full\"}");
+    if (e == ESP_ERR_INVALID_ARG)
+        return send_json(req, "{\"ok\":false,\"error\":\"invalid (SHA1, 6 digits, 30 s, secret >= 10 bytes only)\"}");
+    return send_json(req, "{\"ok\":false,\"error\":\"add failed\"}");
 }
 
 static esp_err_t api_otp_type(httpd_req_t *req) {
@@ -662,6 +744,155 @@ static esp_err_t api_otp_hotp_next(httpd_req_t *req) {
     return send_json(req, buf);
 }
 
+/* ---- SUR-65 firmware update (OTA) ----
+ * HTTPS only, admin session required (login lockout applies to getting one),
+ * and the FIDO root must be unlocked with the PIN on the device. The raw .bin
+ * is streamed into the inactive OTA slot; esp_ota_end() validates it. */
+static esp_err_t api_fw_info(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    char buf[256];
+    ota_info(buf, sizeof(buf));
+    return send_json(req, buf);
+}
+
+static esp_err_t api_fw_update_http(httpd_req_t *req) {
+    httpd_resp_set_status(req, "403 Forbidden");
+    return send_json(req, "{\"ok\":false,\"error\":\"firmware upload needs https://\"}");
+}
+
+static esp_err_t api_fw_update(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    /* Normal case: the PIN must be unlocked. If the chip was provisioned and is now missing or
+     * failing, the PIN can never unlock again, so the admin session alone is enough. Secure
+     * Boot still accepts only images signed with key 1. */
+    if (!fc_is_unlocked() && !fk_chip_failed())
+        return send_json(req, "{\"ok\":false,\"error\":\"unlock the device with the PIN first\"}");
+    if (!fc_is_unlocked()) ESP_LOGW(TAG, "firmware update without PIN unlock: chip failed (fallback mode)");
+    char err[96] = {0};
+    if (ota_session_begin(req->content_len > 0 ? (size_t)req->content_len : 0, err, sizeof(err)) != ESP_OK) {
+        char out[160];
+        snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", err);
+        return send_json(req, out);
+    }
+    /* Display progress: "OTA n" at 0 and then every 3 %, ~9 bytes per message. */
+    int shown_pct = 0;
+    uart_link_send_ota(0);
+    const size_t chunk = 4096;
+    char *buf = malloc(chunk);
+    if (!buf) { ota_session_abort(); uart_link_send_ota(-1); return send_json(req, "{\"ok\":false,\"error\":\"no memory\"}"); }
+    int remaining = req->content_len;
+    int timeouts = 0;
+    esp_err_t e = ESP_OK;
+    while (remaining > 0) {
+        int r = httpd_req_recv(req, buf, remaining < (int)chunk ? remaining : (int)chunk);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 5) continue;
+        if (r <= 0) { e = ESP_FAIL; snprintf(err, sizeof(err), "receive failed"); break; }
+        timeouts = 0;
+        e = ota_session_write(buf, (size_t)r, err, sizeof(err));
+        if (e != ESP_OK) break;
+        remaining -= r;
+        const int pct = ota_session_percent();
+        if (pct >= shown_pct + 3 || (pct == 100 && shown_pct != 100)) {
+            shown_pct = pct;
+            uart_link_send_ota(pct);
+        }
+    }
+    free(buf);
+    char out[192];
+    if (e != ESP_OK) {
+        ota_session_abort();
+        uart_link_send_ota(-1);
+        snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", err);
+        return send_json(req, out);
+    }
+    char msg[96] = {0};
+    if (ota_session_finish(msg, sizeof(msg)) != ESP_OK) {
+        uart_link_send_ota(-1);
+        snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", msg);
+        return send_json(req, out);
+    }
+    uart_link_send_ota(101);
+    snprintf(out, sizeof(out), "{\"ok\":true,\"slot\":\"%s\",\"restart\":true}", msg);
+    esp_err_t r = send_json(req, out);
+    ota_schedule_restart(2000);
+    return r;
+}
+
+/* ---- ATECC608B (SUR-57) ---- */
+static esp_err_t api_chip_status(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    char buf[480];
+    char out[540];
+    if (fk_status_json(buf, sizeof(buf)) < 0) return send_json(req, "{\"ok\":false,\"error\":\"status\"}");
+    snprintf(out, sizeof(out), "{\"ok\":true,\"chip\":%s}", buf);
+    return send_json(req, out);
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static portMUX_TYPE s_prov_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_prov_busy;
+
+/* One-shot provisioning: HTTPS only, admin session, FIDO PIN unlocked on the display,
+ * dry_run defaults to true, a real run needs confirm = "LOCK ATECC FOREVER". */
+static esp_err_t api_chip_provision(httpd_req_t *req) {
+    if (!require_auth(req)) return ESP_OK;
+    if (!fc_is_unlocked())
+        return send_json(req, "{\"ok\":false,\"error\":\"unlock the FIDO PIN on the display first\"}");
+    char body[256];
+    if (read_body(req, body, sizeof(body)) != ESP_OK)
+        return send_json(req, "{\"ok\":false,\"error\":\"body\"}");
+    bool dry = true;
+    (void)json_bool(body, "dry_run", &dry);
+    char hex[72] = {0}, confirm[40] = {0};
+    json_str(body, "web_secret", hex, sizeof(hex));
+    json_str(body, "confirm", confirm, sizeof(confirm));
+    mbedtls_platform_zeroize(body, sizeof(body));
+    uint8_t secret[32] = {0};
+    bool hex_ok = strlen(hex) == 64;
+    for (int i = 0; hex_ok && i < 32; i++) {
+        int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) hex_ok = false;
+        else secret[i] = (uint8_t)((hi << 4) | lo);
+    }
+    mbedtls_platform_zeroize(hex, sizeof(hex));
+    if (!hex_ok) {
+        mbedtls_platform_zeroize(secret, sizeof(secret));
+        return send_json(req, "{\"ok\":false,\"error\":\"web_secret must be 64 hex characters\"}");
+    }
+    if (!dry && strcmp(confirm, "LOCK ATECC FOREVER") != 0) {
+        mbedtls_platform_zeroize(secret, sizeof(secret));
+        return send_json(req, "{\"ok\":false,\"error\":\"confirmation text missing\"}");
+    }
+    taskENTER_CRITICAL(&s_prov_mux);
+    bool busy = s_prov_busy;
+    s_prov_busy = true;
+    taskEXIT_CRITICAL(&s_prov_mux);
+    if (busy) {
+        mbedtls_platform_zeroize(secret, sizeof(secret));
+        return send_json(req, "{\"ok\":false,\"error\":\"provisioning already running\"}");
+    }
+    char msg[240];
+    esp_err_t e = fk_provision_run(secret, dry, msg, sizeof(msg));
+    mbedtls_platform_zeroize(secret, sizeof(secret));
+    for (char *p = msg; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';
+    char out[400];
+    const bool restart = (e == ESP_OK) && !dry;
+    snprintf(out, sizeof(out), "{\"ok\":%s,\"dry_run\":%s,\"restart\":%s,\"msg\":\"%s\"}",
+             e == ESP_OK ? "true" : "false", dry ? "true" : "false", restart ? "true" : "false", msg);
+    esp_err_t r = send_json(req, out);
+    taskENTER_CRITICAL(&s_prov_mux);
+    s_prov_busy = false;
+    taskEXIT_CRITICAL(&s_prov_mux);
+    if (restart) ota_schedule_restart(3000);
+    return r;
+}
+
 static void register_routes(httpd_handle_t srv) {
 #define ROUTE(uri_, method_, handler_) do { \
     httpd_uri_t u = { .uri = uri_, .method = method_, .handler = handler_, .user_ctx = NULL }; \
@@ -696,6 +927,11 @@ static void register_routes(httpd_handle_t srv) {
     ROUTE("/api/otp/type", HTTP_POST, api_otp_type);
     ROUTE("/api/otp/enter", HTTP_POST, api_otp_enter);
     ROUTE("/api/otp/label", HTTP_POST, api_otp_label);
+    ROUTE("/api/fw/info", HTTP_GET, api_fw_info);
+    ROUTE("/api/chip/status", HTTP_GET, api_chip_status);
+    if (srv == s_srv_ssl) ROUTE("/api/chip/provision", HTTP_POST, api_chip_provision);
+    if (srv == s_srv_ssl) ROUTE("/api/fw/update", HTTP_POST, api_fw_update);
+    else ROUTE("/api/fw/update", HTTP_POST, api_fw_update_http);
 #undef ROUTE
 }
 
@@ -704,6 +940,7 @@ esp_err_t web_admin_start(void) {
     cfg.server_port = 80;
     cfg.stack_size = 8192;
     apply_httpd_tuning(&cfg);
+    cfg.open_fn = http_open_nodelay;
 
     esp_err_t e = httpd_start(&s_srv, &cfg);
     if (e != ESP_OK) {
@@ -717,16 +954,18 @@ esp_err_t web_admin_start(void) {
     httpd_ssl_config_t ssl = HTTPD_SSL_CONFIG_DEFAULT();
     ssl.httpd.stack_size = 10240;
     apply_httpd_tuning(&ssl.httpd);
-    /* EMBED_TXTFILES adds a trailing NUL; mbedtls PEM parse requires it in len. */
-    ssl.servercert = servercert_pem_start;
-    ssl.servercert_len = (size_t)(servercert_pem_end - servercert_pem_start);
-    ssl.prvtkey_pem = prvtkey_pem_start;
-    ssl.prvtkey_len = (size_t)(prvtkey_pem_end - prvtkey_pem_start);
+    /* PEM lengths include the trailing NUL (mbedtls PEM parse requires it). */
+    const char *tls_src = "none";
+    if (!fk_tls_get(&ssl.servercert, &ssl.servercert_len, &ssl.prvtkey_pem, &ssl.prvtkey_len, &tls_src)) {
+        ESP_LOGW(TAG, "no TLS identity: HTTPS off, HTTP only");
+        return ESP_OK;
+    }
     if (ssl.servercert_len == 0 || ssl.prvtkey_len == 0 ||
         ssl.servercert[ssl.servercert_len - 1] != '\0' ||
         ssl.prvtkey_pem[ssl.prvtkey_len - 1] != '\0') {
         ESP_LOGE(TAG, "TLS PEM missing NUL terminator");
     }
+    ESP_LOGI(TAG, "TLS identity: %s", tls_src);
 
     e = httpd_ssl_start(&s_srv_ssl, &ssl);
     if (e != ESP_OK) {

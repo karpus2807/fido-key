@@ -45,6 +45,7 @@ bool display_command_parse(const char *json, display_command_t *out) {
     const cJSON *counter = cJSON_GetObjectItemCaseSensitive(root, "counter");
     cJSON *pin_old = cJSON_GetObjectItemCaseSensitive(root, "old");
     cJSON *pin_new = cJSON_GetObjectItemCaseSensitive(root, "new");
+    cJSON *pin_unlock = cJSON_GetObjectItemCaseSensitive(root, "pin");
     bool valid = cJSON_IsString(name) && name->valuestring;
     if (valid && strcmp(name->valuestring, "wifi") == 0) {
         out->type = DISPLAY_CMD_WIFI;
@@ -182,6 +183,14 @@ bool display_command_parse(const char *json, display_command_t *out) {
             strcpy(out->pin_old, pin_old->valuestring);
             strcpy(out->pin_new, pin_new->valuestring);
         }
+    } else if (valid && strcmp(name->valuestring, "unlock") == 0) {
+        out->type = DISPLAY_CMD_UNLOCK;
+        valid = cJSON_IsString(pin_unlock) && pin_unlock->valuestring &&
+                strlen(pin_unlock->valuestring) >= 1 &&
+                strlen(pin_unlock->valuestring) < sizeof(out->pin_new);
+        if (valid) strcpy(out->pin_new, pin_unlock->valuestring);
+    } else if (valid && strcmp(name->valuestring, "lock") == 0) {
+        out->type = DISPLAY_CMD_LOCK;
     } else if (valid && strcmp(name->valuestring, "pin_set") == 0) {
         out->type = DISPLAY_CMD_PIN_SET;
         valid = cJSON_IsString(pin_new) && pin_new->valuestring &&
@@ -245,6 +254,7 @@ bool display_command_parse(const char *json, display_command_t *out) {
     if (cJSON_IsString(secret)) clear_secret(secret->valuestring);
     if (cJSON_IsString(pin_old)) clear_secret(pin_old->valuestring);
     if (cJSON_IsString(pin_new)) clear_secret(pin_new->valuestring);
+    if (cJSON_IsString(pin_unlock)) clear_secret(pin_unlock->valuestring);
     cJSON_Delete(root);
     if (!valid) {
         wipe(out->password, sizeof(out->password));

@@ -1,3 +1,4 @@
+#include "esp_attr.h"
 #include "uart_link.h"
 
 #include <stdio.h>
@@ -21,7 +22,8 @@
 #define LINK_STATUS 8192
 
 static const char *TAG = "uart_link";
-static char s_rx[LINK_BUFFER];
+static char s_rx[LINK_BUFFER];   /* Internal RAM on purpose: unlock/PIN-change frames pass
+                                   * through this line buffer, and secrets never go to PSRAM. */
 static size_t s_rx_len;
 static char *s_status;
 static char *s_tx_status;
@@ -80,6 +82,9 @@ static volatile uint8_t s_pin_change_cmd;
 static volatile uint8_t s_ready_cmd;
 static char s_pin_set_new[73];
 static volatile uint8_t s_pin_set_cmd;
+static char s_unlock_pin[73];          /* boot unlock PIN from the display */
+static volatile uint8_t s_unlock_cmd;
+static volatile uint8_t s_lock_cmd;
 static char s_ap_pass_new[65];
 static volatile uint8_t s_ap_pass_cmd;
 static char s_msg[80];
@@ -261,6 +266,21 @@ static void process_line(const char *line) {
     case DISPLAY_CMD_READY:
         __atomic_store_n(&s_ready_cmd, 1, __ATOMIC_RELEASE);
         break;
+    case DISPLAY_CMD_UNLOCK: {
+        bool queued = false;
+        portENTER_CRITICAL(&s_secret_lock);
+        if (!s_unlock_cmd) {
+            memcpy(s_unlock_pin, command.pin_new, sizeof(s_unlock_pin));
+            s_unlock_cmd = 1;
+            queued = true;
+        }
+        portEXIT_CRITICAL(&s_secret_lock);
+        if (!queued) ESP_LOGW(TAG, "unlock already pending");
+        break;
+    }
+    case DISPLAY_CMD_LOCK:
+        __atomic_store_n(&s_lock_cmd, 1, __ATOMIC_RELEASE);
+        break;
     case DISPLAY_CMD_PIN_CHANGE: {
         bool queued = false;
         portENTER_CRITICAL(&s_secret_lock);
@@ -312,6 +332,7 @@ static void link_task(void *arg) {
                 ESP_LOGW(TAG, "discarding oversized command");
             }
         }
+        if (n > 0) memset(chunk, 0, (size_t)n);   /* may hold a PIN frame */
 
         uint8_t led_r, led_g, led_b, led_dirty;
         portENTER_CRITICAL(&s_led_lock);
@@ -402,7 +423,9 @@ esp_err_t uart_link_init(void) {
     err = uart_set_pin(LINK_UART, LINK_TX_GPIO, LINK_RX_GPIO,
                        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) goto fail;
-    if (xTaskCreate(link_task, "uart_link", 4096, NULL, 5, NULL) != pdPASS) {
+    /* 5 KiB (SUR-60): at 4 KiB only ~1 KB was left at the 60 s check. Internal on
+     * purpose: PIN frames are parsed on this stack. */
+    if (xTaskCreate(link_task, "uart_link", 5120, NULL, 5, NULL) != pdPASS) {
         err = ESP_ERR_NO_MEM;
         goto fail;
     }
@@ -478,8 +501,22 @@ void uart_link_send_countdown(int n) {
         ESP_LOGW(TAG, "countdown write failed");
 }
 
+void uart_link_send_ota(int n) {
+    char line[16];
+    int len = snprintf(line, sizeof(line), "OTA %d\n", n);
+    if (len > 0 && uart_write_bytes(LINK_UART, line, (size_t)len) != len)
+        ESP_LOGW(TAG, "OTA progress write failed");
+}
+
 bool uart_link_take_ready(void) {
     return __atomic_exchange_n(&s_ready_cmd, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+bool uart_link_status_pending(void) {
+    status_lock();
+    bool p = s_status_flush != 0;
+    status_unlock();
+    return p;
 }
 
 esp_err_t uart_link_set_status(const char *json) {
@@ -658,6 +695,25 @@ bool uart_link_take_pin_set(char *new_pin, size_t new_size) {
     s_pin_set_cmd = 0;
     portEXIT_CRITICAL(&s_secret_lock);
     return fits;
+}
+
+bool uart_link_take_unlock(char *pin, size_t pin_size) {
+    if (!pin || pin_size == 0) return false;
+    portENTER_CRITICAL(&s_secret_lock);
+    if (!s_unlock_cmd) {
+        portEXIT_CRITICAL(&s_secret_lock);
+        return false;
+    }
+    bool fits = strlen(s_unlock_pin) < pin_size;
+    if (fits) strcpy(pin, s_unlock_pin);
+    memset(s_unlock_pin, 0, sizeof(s_unlock_pin));
+    s_unlock_cmd = 0;
+    portEXIT_CRITICAL(&s_secret_lock);
+    return fits;
+}
+
+bool uart_link_take_lock(void) {
+    return __atomic_exchange_n(&s_lock_cmd, 0, __ATOMIC_ACQ_REL) != 0;
 }
 
 bool uart_link_take_ap_pass(char *pass, size_t pass_size) {

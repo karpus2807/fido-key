@@ -32,6 +32,7 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
 #qrCanvas{display:none}
 #qrStage{position:relative;background:#000;border-radius:8px;overflow:hidden}
 #qrStage video,#qrStage img{width:100%;max-height:360px;background:#000;object-fit:cover;display:block}
+#qrStage.mirror video,#qrStage.mirror #qrOverlay{transform:scaleX(-1)}
 #qrOverlay{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
 #qrStill.hidden{display:none}
 #qrTools{margin:.35rem 0 0;align-items:end}
@@ -51,9 +52,9 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
 <body>
 <div id="loginBox" class="card">
   <h1>Fidokey Admin</h1>
-  <p class="msg">LAB only — default <code>admin / admin</code></p>
-  <label>User</label><input id="lu" value="admin" autocomplete="username"/>
-  <label>Password</label><input id="lp" type="password" value="CHANGE_ME_ADMIN_PASS" autocomplete="current-password"/>
+
+  <label>User</label><input id="lu" autocomplete="username"/>
+  <label>Password</label><input id="lp" type="password" autocomplete="current-password"/>
   <div class="msg" id="lmsg"></div>
   <button onclick="doLogin()">Login</button>
 </div>
@@ -64,7 +65,7 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
   <button class="sec" onclick="doLogout()">Logout</button>
 </header>
 <main>
-  <div id="defBanner" class="banner hidden">Default admin password still active — change it under Account.</div>
+  <div id="defBanner" class="banner hidden">Default admin password is still in use. Change it under Account.</div>
   <nav id="tabs">
     <button class="on" data-t="dash">Status</button>
     <button data-t="wifi">Wi‑Fi</button>
@@ -180,13 +181,13 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
 
     <h2 style="margin-top:1rem">Scan QR and other codes</h2>
     <div id="httpsHint" class="banner hidden">This page is not a secure context (plain <b>http://</b>). Chrome and Firefox block the live camera here. Open <b>https://</b> on the same host (port 443), accept the LAB self-signed certificate, then use Open camera. Or tap <b>Take / upload photo</b> below — that uses the phone camera app and works on HTTP.</div>
-    <p class="msg">Hold the code inside the box — including very small / mini QR codes. Live scan requests the highest camera resolution and zooms the centre. Use the zoom slider for tiny codes, or <b>Capture</b> / upload a still (full-resolution, scans the whole photo). Authenticator <code>otpauth://</code> QRs can be added as accounts; any other barcode or 2D code shows the decoded text. Secrets are never shown.</p>
+    <p class="msg">Hold the code inside the box — including very small / mini QR codes. Dense codes (Google Authenticator export with many accounts): let the QR fill most of the box, hold steady 1-2 s, use zoom/torch if shown. If live scan does not pick it up, tap <b>Capture</b> or use <b>Take photo</b> / <b>Choose image</b> below — stills are decoded at full resolution. Use the zoom slider for tiny codes, or <b>Capture</b> / upload a still (full-resolution, scans the whole photo). Authenticator <code>otpauth://</code> QRs can be added as accounts; any other barcode or 2D code shows the decoded text. Secrets are never shown.</p>
     <div id="qrWrap" class="hidden">
       <div id="qrStage">
         <video id="qrVideo" playsinline muted autoplay></video>
         <canvas id="qrOverlay"></canvas>
         <img id="qrStill" class="hidden" alt="Captured photo"/>
-        <div id="qrHint">Hold even tiny codes in the centre · tap to focus</div>
+        <div id="qrHint">Fill the box with the QR · hold steady · tap to focus</div>
       </div>
       <div id="qrTools" class="row">
         <div id="qrZoomBox" class="hidden"><label>Zoom</label><input type="range" id="qrZoom" min="1" max="1" step="0.1" value="1"/></div>
@@ -199,8 +200,10 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
     <button type="button" class="sec" id="qrCapBtn" onclick="qrCapture()" disabled>Capture</button>
     <button type="button" class="sec hidden" id="qrRetakeBtn" onclick="qrRetake()">Retake</button>
     <button type="button" class="sec" onclick="qrStop()">Stop</button>
-    <label>Take / upload photo (works on HTTP)</label>
+    <label>Take photo (camera app, full resolution — works on HTTP)</label>
     <input type="file" id="qrFile" accept="image/*" capture="environment" onchange="qrFromFile(event)"/>
+    <label>Or choose an image / screenshot</label>
+    <input type="file" id="qrFile2" accept="image/*" onchange="qrFromFile(event)"/>
     <label>Or paste otpauth / migration URL or decoded text</label>
     <input id="qrPaste" placeholder="otpauth://… or any barcode text"/>
     <button type="button" class="sec" onclick="qrFromPaste()">Import paste</button>
@@ -227,6 +230,12 @@ nav button.on{background:var(--acc);color:#041018;font-weight:700}
     <label>Confirm</label><input id="anew2" type="password"/>
     <button onclick="acctPass()">Change password</button>
     <div class="msg" id="amsg"></div>
+    <h2>Firmware update</h2>
+    <div class="stat" id="fwStat"></div>
+    <label>Firmware file (fidokey.bin)</label><input id="fwFile" type="file" accept=".bin"/>
+    <button onclick="fwUpload()">Upload and restart</button>
+    <div id="fwBarWrap" class="hidden" style="height:10px;background:#1f2b42;border-radius:5px;overflow:hidden;margin:8px 0"><div id="fwBar" style="height:100%;width:0;background:#2dd4bf;transition:width .2s"></div></div>
+    <div class="msg" id="fwmsg">Requires HTTPS and the device unlocked with the PIN. If the security chip has failed, the admin login alone is enough.</div>
   </section>
 </main>
 </div>
@@ -257,10 +266,13 @@ $$('#tabs button').forEach(b=>b.onclick=()=>{
     const el=$('#'+id);if(!el)return;el.classList.toggle('hidden',id!==tab)
   });
   if(tab!=='otp' && typeof qrStop==='function') qrStop();
+  if(tab==='acct') fwInfo();
 });
 function kv(el,rows){el.innerHTML=rows.map(([k,v,c])=>`<div><b>${k}</b></div><div class="${c||''}">${v}</div>`).join('')}
-async function refresh(){
-  const s=await api('GET','/api/status');
+async function refresh(pre){
+  /* status + otp in parallel; 'pre' is an optional already-started status request */
+  const sp=(pre&&typeof pre.then==='function')?pre:api('GET','/api/status');
+  const [s,o]=await Promise.all([sp,api('GET','/api/otp')]);
   $('#defBanner').classList.toggle('hidden',!s.default_admin);
   kv($('#dashStat'),[
     ['USB FIDO','active'],
@@ -318,11 +330,11 @@ async function refresh(){
   ]);
   $('#pinSetBox').classList.toggle('hidden',!!s.pin_set);
   $('#pinChgBox').classList.toggle('hidden',!s.pin_set);
-  const o=await api('GET','/api/otp');
   const enter=$('#otpEnter');
   if(enter && o.type_enter!=null) enter.checked=!!o.type_enter;
   const tb=$('#otpl');tb.innerHTML='';
   window._otpAccounts=o.accounts||[];
+  window._otpMax=o.max||30;
   (o.accounts||[]).forEach(a=>{
     const tr=document.createElement('tr');
     tr.className='otpRow';
@@ -481,6 +493,58 @@ async function otpAdd(){
 async function otpDel(i){await api('POST','/api/otp/del',{i});refresh()}
 async function otpClear(){if(confirm('Clear all OTP?')){await api('POST','/api/otp/clear');refresh()}}
 async function hotpNext(i){await api('POST','/api/otp/hotp_next',{i});refresh()}
+async function fwInfo(){
+  try{const j=await api('GET','/api/fw/info');
+    if(j.ok)kv($('#fwStat'),[['Version',esc(j.version)],['Running',esc(j.running)+' ('+esc(j.state)+')'],['Next slot',esc(j.next)]]);
+  }catch(e){}
+}
+let fwBusy=false;
+function fwErrText(e){
+  e=String(e||'');
+  if(/https/.test(e))return 'Use https:// to upload firmware.';
+  if(/PIN|unlock/.test(e))return 'Unlock the device with the PIN first.';
+  if(/not confirmed/.test(e))return 'The device is still checking the last update. Wait one minute and try again.';
+  if(/busy/.test(e))return 'Another update is already running.';
+  if(/size|short/.test(e))return 'The file size is not valid for this device.';
+  if(/not an ESP|not for ESP32|no app descriptor|wrong project/.test(e))return 'This file is not Fidokey firmware.';
+  if(/image check|signature/.test(e))return 'The firmware file is damaged or not valid.';
+  if(/no OTA slot/.test(e))return 'No update slot is available on this device.';
+  return 'Update failed. Please try again.'+(e?' ('+e+')':'');
+}
+function fwFail(t){fwBusy=false;$('#fwBarWrap').classList.add('hidden');$('#fwmsg').textContent=t}
+function fwUpload(){
+  if(fwBusy)return;
+  const f=$('#fwFile').files[0];
+  if(!f){$('#fwmsg').textContent='Choose a firmware file (.bin).';return}
+  if(location.protocol!=='https:'){$('#fwmsg').textContent='Use https:// to upload firmware.';return}
+  if(!confirm('Install '+f.name+' ('+Math.round(f.size/1024)+' KB) and restart the device?'))return;
+  fwBusy=true;
+  const bar=$('#fwBar'),wrap=$('#fwBarWrap');
+  wrap.classList.remove('hidden');bar.style.width='0';
+  $('#fwmsg').textContent='Installing firmware… 0%';
+  const x=new XMLHttpRequest();
+  x.open('POST','/api/fw/update');x.withCredentials=true;
+  x.setRequestHeader('Content-Type','application/octet-stream');
+  x.timeout=300000;
+  x.upload.onprogress=ev=>{
+    if(!ev.lengthComputable)return;
+    const p=Math.floor(ev.loaded*100/ev.total);
+    bar.style.width=p+'%';
+    $('#fwmsg').textContent=p<100?'Installing firmware… '+p+'%':'Verifying…';
+  };
+  x.upload.onload=()=>{bar.style.width='100%';$('#fwmsg').textContent='Verifying…'};
+  x.onload=()=>{
+    if(x.status===401){fwBusy=false;showLogin();return}
+    let j;try{j=JSON.parse(x.responseText)}catch(e){j={ok:false,error:''}}
+    if(!j.ok){fwFail(fwErrText(j.error));return}
+    bar.style.width='100%';
+    $('#fwmsg').textContent='Installed, restarting…';
+    setTimeout(()=>{fwBusy=false;$('#fwmsg').textContent='Reconnect and unlock with PIN.'},6000);
+  };
+  x.onerror=()=>fwFail('Connection lost. Check that the device is on and try again.');
+  x.ontimeout=()=>fwFail('The upload timed out. Please try again.');
+  x.send(f);
+}
 async function acctPass(){
   if($('#anew').value!==$('#anew2').value){$('#amsg').textContent='Mismatch';return}
   const j=await api('POST','/api/admin/password',{old:$('#aold').value,pass:$('#anew').value});
@@ -510,19 +574,24 @@ function u8fromB64url(s){
   return u;
 }
 function pbReadVarint(buf,i){
-  let x=0,s=0; for(;;){ const b=buf[i++]; x|=(b&127)<<s; if(b<128) return [x>>>0,i]; s+=7; if(s>35) throw 0; }
-}
-function pbSkip(buf,i,wt){
+  /* up to 64-bit varints; arithmetic (not bitwise) so values >2^31 stay correct */
+  let x=0,m=1;
+  for(let n=0;n<10;n++){
+    if(i>=buf.length) throw new Error('truncated');
+    const b=buf[i++]; x+=(b&127)*m; if(b<128) return [x,i]; m*=128;
+  }
+  throw new Error('varint');
+}function pbSkip(buf,i,wt){
   if(wt===0) return pbReadVarint(buf,i)[1];
   if(wt===1) return i+8; if(wt===5) return i+4;
   if(wt===2){ const [n,j]=pbReadVarint(buf,i); return j+n; }
   throw 0;
 }
 function parseOtpParams(buf){
-  let i=0, secret=null, name='', issuer='', type=2, counter=0;
+  let i=0, secret=null, name='', issuer='', type=2, counter=0, algo=1, digits=1;
   while(i<buf.length){
     const [tag,j]=pbReadVarint(buf,i); i=j;
-    const fn=tag>>>3, wt=tag&7;
+    const fn=Math.floor(tag/8), wt=tag%8;
     if(wt===2){
       const [n,k]=pbReadVarint(buf,i); i=k;
       const slice=buf.slice(i,i+n); i+=n;
@@ -531,31 +600,43 @@ function parseOtpParams(buf){
       else if(fn===3) issuer=new TextDecoder().decode(slice);
     } else if(wt===0){
       const [v,k]=pbReadVarint(buf,i); i=k;
-      if(fn===6) type=v; if(fn===7) counter=v;
+      if(fn===4) algo=v; else if(fn===5) digits=v; else if(fn===6) type=v; else if(fn===7) counter=v;
     } else i=pbSkip(buf,i,wt);
   }
   if(!secret||!secret.length) return null;
-  const account=name||'otp';
-  const label=(issuer?issuer+':':'')+account;
-  return {kind:type===1?'hotp':'totp', name:account||label, issuer, account, secret:b32enc(secret), counter};
-}
-function parseMigration(url){
+  /* Google Authenticator puts "Issuer:account" in name when an issuer exists */
+  let account=name||'otp';
+  if(issuer && account.startsWith(issuer+':')) account=account.slice(issuer.length+1).trim();
+  const out={kind:type===1?'hotp':'totp', name:account, issuer, account, secret:b32enc(secret), counter};
+  const bad=[];
+  if(algo!==0 && algo!==1) bad.push(({2:'SHA256',3:'SHA512',4:'MD5'})[algo]||('algo '+algo));
+  if(digits===2) bad.push('8 digits');
+  if(secret.length<10) bad.push('short secret');
+  if(secret.length>64) bad.push('long secret');
+  if(bad.length) out.unsupported=bad.join(', ');
+  return out;
+}function parseMigration(url){
   const q=url.indexOf('data='); if(q<0) return [];
-  const data=decodeURIComponent(url.slice(q+5).split('&')[0]);
+  let data=url.slice(q+5).split('&')[0].split('#')[0];
+  try{ data=decodeURIComponent(data); }catch(e){}
+  data=data.replace(/ /g,'+').replace(/[\r\n\t]+/g,''); /* '+' may arrive form-decoded as space */
   const buf=u8fromB64url(data);
-  const out=[]; let i=0;
+  const out=[]; let i=0, bsize=0, bidx=0;
   while(i<buf.length){
     const [tag,j]=pbReadVarint(buf,i); i=j;
-    const fn=tag>>>3, wt=tag&7;
+    const fn=Math.floor(tag/8), wt=tag%8;
     if(fn===1 && wt===2){
       const [n,k]=pbReadVarint(buf,i); i=k;
       const p=parseOtpParams(buf.slice(i,i+n)); i+=n;
       if(p) out.push(p);
+    } else if(wt===0 && (fn===3||fn===4)){
+      const [v,k]=pbReadVarint(buf,i); i=k;
+      if(fn===3) bsize=v; else bidx=v;
     } else i=pbSkip(buf,i,wt);
   }
+  if(bsize>1) out.forEach(a=>{ a.batch=(bidx+1)+'/'+bsize; });
   return out;
-}
-function parseOtpauth(url){
+}function parseOtpauth(url){
   try{
     const u=new URL(url);
     if(u.protocol!=='otpauth:') return [];
@@ -569,7 +650,16 @@ function parseOtpauth(url){
     const secret=(u.searchParams.get('secret')||'').replace(/\s/g,'').toUpperCase();
     if(!secret) return [];
     const counter=parseInt(u.searchParams.get('counter')||'0',10)||0;
-    return [{kind,name,issuer,account,secret,counter}];
+    const out={kind,name,issuer,account,secret,counter};
+    const bad=[];
+    const alg=(u.searchParams.get('algorithm')||'SHA1').toUpperCase();
+    if(alg!=='SHA1') bad.push(alg);
+    const dg=parseInt(u.searchParams.get('digits')||'6',10);
+    if(dg!==6) bad.push(dg+' digits');
+    const per=parseInt(u.searchParams.get('period')||'30',10);
+    if(kind==='totp' && per!==30) bad.push(per+'s period');
+    if(bad.length) out.unsupported=bad.join(', ');
+    return [out];
   }catch(e){ return []; }
 }
 function parseQrText(text){
@@ -588,13 +678,20 @@ function qrAccountLabel(a){
   if(a.issuer && a.account) return a.issuer+' · '+a.account;
   return a.name||'account';
 }
+function qrFreeSlots(){
+  const max=window._otpMax||30, used=(window._otpAccounts||[]).length;
+  return Math.max(0,max-used);
+}
 function qrRenderResults(){
   const box=$('#qrResults'); if(!box) return;
   if(!qrPending.length){ box.innerHTML=''; return; }
-  box.innerHTML=qrPending.map((a,i)=>'<div class="qrHit"><div><b>'+esc(qrAccountLabel(a))+'</b> <span class="msg">'+esc((a.kind||'totp').toUpperCase())+'</span></div><button type="button" onclick="qrAddOne('+i+')">Add</button></div>').join('')
-    +(qrPending.length>1?'<button type="button" onclick="qrImportAll()">Add all</button>':'');
-}
-function qrQueue(accounts){
+  const ok=qrPending.filter(a=>!a.unsupported).length, free=qrFreeSlots();
+  box.innerHTML=qrPending.map((a,i)=>'<div class="qrHit"><div><b>'+esc(qrAccountLabel(a))+'</b> <span class="msg">'+esc((a.kind||'totp').toUpperCase())+(a.batch?' · batch '+esc(a.batch):'')+'</span>'
+      +(a.unsupported?' <span class="bad">not supported: '+esc(a.unsupported)+'</span>':'')+'</div>'
+      +(a.unsupported?'':'<button type="button" onclick="qrAddOne('+i+')">Add</button>')+'</div>').join('')
+    +(ok>free?'<div class="msg bad">Device has '+free+' free slot(s) of '+(window._otpMax||30)+' — only the first '+free+' will fit.</div>':'')
+    +(ok>1?'<button type="button" onclick="qrImportAll()">Add all ('+ok+')</button>':'');
+}function qrQueue(accounts){
   let n=0;
   for(const a of accounts){
     const key=a.kind+'|'+a.name+'|'+a.secret;
@@ -603,7 +700,8 @@ function qrQueue(accounts){
   }
   if(n){
     qrRenderResults();
-    $('#omsg').textContent='Decoded '+n+' account'+(n>1?'s':'')+' — review and tap Add. Secret is not shown.';
+    const b=accounts.find(a=>a.batch);
+    $('#omsg').textContent='Decoded '+n+' account'+(n>1?'s':'')+(b?' (Google export batch '+b.batch+' — scan the other batches too)':'')+' — review and tap Add. Secret is not shown.';
   }
   return n;
 }
@@ -647,7 +745,10 @@ function qrGetBd(){
   return qrBd;
 }
 const ZX_VER='3.1.8';
-function qrAsset(path){ return path+'?v='+ZX_VER; }
+/* absolute URL: relative paths do not resolve inside a blob: Web Worker */
+function qrAsset(path){ return new URL(path+'?v='+ZX_VER, location.href).href; }
+const QR_FMTS=['QRCode','MicroQRCode','RMQRCode'];
+const ALL_2D_FMTS=['QRCode','MicroQRCode','RMQRCode','Aztec','DataMatrix','PDF417'];
 function qrOtpVisible(){
   const el=$('#otp');
   return !!(el && !el.classList.contains('hidden') && !document.hidden);
@@ -658,7 +759,7 @@ async function ensureZXing(){
   if(qrZxLoading) return qrZxLoading;
   qrZxLoading=(async()=>{
     /* Prefer a Web Worker so tryHarder WASM does not freeze the UI thread. */
-    if(typeof Worker==='function'){
+    if(typeof Worker==='function') try{
       const src="self.window=self;self.importScripts('"+qrAsset('/zxing-reader.js')+"');\n"+
         "const locate=(path,prefix)=>path&&String(path).endsWith('.wasm')?'"+qrAsset('/zxing_reader.wasm')+"':(prefix||'')+path;\n"+
         "let boot=null;\n"+
@@ -679,7 +780,7 @@ async function ensureZXing(){
       qrZxWorker=w;
       qrZxReady=true;
       return true;
-    }
+    }catch(e){ qrZxWorker=null; /* fall through to main-thread ZXing */ }
     /* Fallback: main-thread ZXing (throttled by the live loop). */
     if(!window.ZXingWASM){
       await new Promise((res,rej)=>{
@@ -711,14 +812,15 @@ async function qrDetectZxing(pack, opts){
   if(!(await ensureZXing())) return null;
   const options=Object.assign({
     tryHarder:true, tryRotate:true, tryInvert:true, tryDownscale:true,
-    maxNumberOfSymbols:8, formats:[]
+    maxNumberOfSymbols:8, formats:QR_FMTS
   }, opts||{});
+  const tmo=options.timeoutMs||4000; delete options.timeoutMs;
   try{
     if(qrZxWorker){
       const id=++qrZxJob;
       const buf=pack.img.data.buffer.slice(0); /* copy so the canvas buffer stays usable */
       const hit=await new Promise((res)=>{
-        const to=setTimeout(()=>res(null), 4000);
+        const to=setTimeout(()=>res(null), tmo);
         const onmsg=(ev)=>{
           if(!ev.data||ev.data.op!=='result'||ev.data.id!==id) return;
           qrZxWorker.removeEventListener('message', onmsg);
@@ -751,11 +853,31 @@ function qrMapLoc(loc, ox,oy,sx,sy){
   if(loc.tl) return {tl:pt(loc.tl),tr:pt(loc.tr),br:pt(loc.br),bl:pt(loc.bl)};
   return null;
 }
-function qrJsQR(data,w,h){
+function qrFlipH(data,w,h){
+  /* horizontally mirrored copy of RGBA pixels (decode-side only, never shown) */
+  const out=new Uint8ClampedArray(data.length);
+  for(let y=0;y<h;y++){
+    let a=y*w*4, b=a+(w-1)*4;
+    for(let x=0;x<w;x++,a+=4,b-=4){
+      out[b]=data[a]; out[b+1]=data[a+1]; out[b+2]=data[a+2]; out[b+3]=data[a+3];
+    }
+  }
+  return out;
+}
+function qrJsQR(data,w,h,flipRetry){
   if(!window.jsQR||!data||w<16||h<16) return null;
   try{
     const r=jsQR(data,w,h,{inversionAttempts:'attemptBoth'});
     if(r&&r.data) return {text:r.data, format:'QRCode', loc:r.location};
+    if(flipRetry){
+      const f=jsQR(qrFlipH(data,w,h),w,h,{inversionAttempts:'attemptBoth'});
+      if(f&&f.data){
+        const L=f.location, mp=p=>({x:w-p.x,y:p.y});
+        return {text:f.data, format:'QRCode', loc:{
+          topLeftCorner:mp(L.topLeftCorner), topRightCorner:mp(L.topRightCorner),
+          bottomRightCorner:mp(L.bottomRightCorner), bottomLeftCorner:mp(L.bottomLeftCorner)}};
+      }
+    }
   }catch(e){}
   return null;
 }
@@ -848,7 +970,7 @@ function qrDrawSource(src,sx,sy,sw,sh,maxEdge,minEdge){
 }
 function qrTryJsQRVariants(pack, variants){
   const {img,dw,dh}=pack;
-  let hit=qrJsQR(img.data,dw,dh);
+  let hit=qrJsQR(img.data,dw,dh,true);
   if(hit) return hit;
   if(!variants) return null;
   const gray=qrGray(img);
@@ -857,8 +979,10 @@ function qrTryJsQRVariants(pack, variants){
   if(variants.sharp) ops.push(qrSharpen(qrStretch(gray),dw,dh));
   if(variants.otsu) ops.push(qrOtsu(qrStretch(gray)));
   if(variants.adapt) ops.push(qrAdaptive(qrStretch(gray),dw,dh));
+  let firstOp=true;
   for(const g of ops){
-    hit=qrJsQR(qrGrayRGBA(g,dw,dh,false).data,dw,dh);
+    hit=qrJsQR(qrGrayRGBA(g,dw,dh,false).data,dw,dh,firstOp);
+    firstOp=false;
     if(hit) return hit;
     hit=qrJsQR(qrGrayRGBA(g,dw,dh,true).data,dw,dh);
     if(hit) return hit;
@@ -888,35 +1012,42 @@ function qrMapped(hit,x,y,sw,sh,pack){
   hit.map={ox:x,oy:y,sx:sw/pack.dw,sy:sh/pack.dh};
   return hit;
 }
+function qrCrop(w,h,f){ const side=Math.min(w,h)*f; return {x:(w-side)/2,y:(h-side)/2,w:side,h:side}; }
+/* One decode attempt: crop -> canvas at the requested scale (max=0: never downscale,
+ * min: upscale small crops) -> zxing (opt) or jsQR (+ contrast/sharpen/threshold variants). */
+async function qrRunPass(src,p){
+  const r=p.r, pack=qrDrawSource(src,r.x,r.y,r.w,r.h,p.max||0,p.min||0);
+  let hit=null;
+  if(p.eng==='zx'){
+    if(await ensureZXing()){
+      const px=pack.dw*pack.dh;
+      hit=await qrDetectZxing(pack,Object.assign({maxNumberOfSymbols:2,timeoutMs:Math.max(4000,Math.round(px/1e6*4000))},p.opt||{}));
+    }
+  }else{ await ensureJsQR(); hit=qrTryJsQRVariants(pack,p.v||null); }
+  return hit?qrMapped(hit,r.x,r.y,r.w,r.h,pack):null;
+}
+function qrLivePasses(w,h){
+  const full={x:0,y:0,w:w,h:h};
+  return [
+    {eng:'zx',r:full,max:1920},                                        /* whole frame at 1:1 */
+    {eng:'js',r:qrCrop(w,h,0.9),max:1200},                             /* centre ~1:1 */
+    {eng:'zx',r:qrCrop(w,h,0.75),min:900,opt:{binarizer:'GlobalHistogram'}},
+    {eng:'js',r:full,max:1280,v:{stretch:true}},
+    {eng:'zx',r:qrCrop(w,h,0.5),min:1000},                             /* small centre, upscaled */
+    {eng:'js',r:qrCrop(w,h,0.6),min:900,v:{stretch:true,sharp:true}}
+  ];
+}
 async function qrDetectLive(src,w,h){
   let hit=await qrDetectBarcode(src);
   if(hit){ hit.map={ox:0,oy:0,sx:1,sy:1}; return hit; }
-  const side=Math.min(w,h);
-  const rois=[
-    {x:0,y:0,w:w,h:h,max:960,min:0},
-    {x:(w-side*0.5)/2,y:(h-side*0.5)/2,w:side*0.5,h:side*0.5,max:1200,min:1000},
-    {x:(w-side/3)/2,y:(h-side/3)/2,w:side/3,h:side/3,max:1200,min:1100},
-    {x:(w-side*0.25)/2,y:(h-side*0.25)/2,w:side*0.25,h:side*0.25,max:1200,min:1100}
-  ];
-  const order=[0, 1+(qrLiveRoi%3)];
-  qrLiveRoi++;
-  const zx=await ensureZXing();
-  for(const idx of order){
-    const r=rois[idx];
-    const pack=qrDrawSource(src,r.x,r.y,r.w,r.h,r.max,r.min);
-    if(zx){
-      hit=await qrDetectZxing(pack,{maxNumberOfSymbols:4});
-      if(hit) return qrMapped(hit,r.x,r.y,r.w,r.h,pack);
-    }
+  const passes=qrLivePasses(w,h);
+  for(let k=0;k<2;k++){ /* two passes per frame (one zxing, one jsQR), rotating over frames */
+    const p=passes[qrLiveRoi%passes.length]; qrLiveRoi++;
+    hit=await qrRunPass(src,p);
+    if(hit) return hit;
   }
-  await ensureJsQR();
-  const tight=rois[1+((qrLiveRoi+2)%3)];
-  const pack=qrDrawSource(src,tight.x,tight.y,tight.w,tight.h,tight.max,tight.min);
-  hit=qrTryJsQRVariants(pack,{stretch:true,sharp:true});
-  if(hit) return qrMapped(hit,tight.x,tight.y,tight.w,tight.h,pack);
   return null;
-}
-function qrTiles(w,h){
+}function qrTiles(w,h){
   const out=[{x:0,y:0,w:w,h:h,max:2200,min:0}];
   function grid(frac, overlap, maxE, minE){
     const tw=Math.max(32,Math.floor(w*frac)), th=Math.max(32,Math.floor(h*frac));
@@ -943,26 +1074,38 @@ async function qrDetectHeavy(src){
   if(!w||!h) return null;
   let hit=await qrDetectBarcode(src);
   if(hit) return hit;
-  const tiles=qrTiles(w,h);
-  if(await ensureZXing()){
-    for(const cr of tiles){
-      const pack=qrDrawSource(src,cr.x,cr.y,cr.w,cr.h,cr.max,cr.min);
-      hit=await qrDetectZxing(pack,{maxNumberOfSymbols:8});
-      if(hit) return qrMapped(hit,cr.x,cr.y,cr.w,cr.h,pack);
-      await new Promise(r=>setTimeout(r,0));
-    }
+  const t0=performance.now(), budget=30000, full={x:0,y:0,w:w,h:h};
+  const zx=await ensureZXing();
+  const passes=[];
+  if(zx){
+    passes.push({eng:'zx',r:full,max:3000,opt:{formats:ALL_2D_FMTS}});              /* full resolution */
+    passes.push({eng:'zx',r:full,max:3000,opt:{binarizer:'GlobalHistogram'}});
+    passes.push({eng:'zx',r:qrCrop(w,h,0.8),max:2600});
+    passes.push({eng:'zx',r:qrCrop(w,h,0.6),max:2600,min:1400});
+    passes.push({eng:'zx',r:qrCrop(w,h,0.6),max:2600,min:1400,opt:{binarizer:'GlobalHistogram'}});
+    passes.push({eng:'zx',r:qrCrop(w,h,0.4),max:2600,min:1400});
+    passes.push({eng:'zx',r:full,max:1400});                                         /* blurred/huge: downscaled */
+    passes.push({eng:'zx',r:qrCrop(w,h,0.8),max:2600,opt:{isPure:true}});
   }
-  await ensureJsQR();
-  const variants={stretch:true,sharp:true,otsu:true,adapt:true};
-  for(const cr of tiles){
-    const pack=qrDrawSource(src,cr.x,cr.y,cr.w,cr.h,cr.max||Math.max(cr.w,cr.h),cr.min||0);
-    hit=qrTryJsQRVariants(pack,variants);
-    if(hit) return qrMapped(hit,cr.x,cr.y,cr.w,cr.h,pack);
+  passes.push({eng:'js',r:full,max:1600});
+  passes.push({eng:'js',r:qrCrop(w,h,0.8),max:2000,v:{stretch:true,sharp:true}});
+  passes.push({eng:'js',r:qrCrop(w,h,0.6),max:2000,min:1200,v:{stretch:true,sharp:true,adapt:true}});
+  passes.push({eng:'js',r:qrCrop(w,h,0.4),max:2000,min:1200,v:{stretch:true,adapt:true,otsu:true}});
+  for(const p of passes){
+    if(performance.now()-t0>budget) return null;
+    hit=await qrRunPass(src,p);
+    if(hit) return hit;
+    await new Promise(r=>setTimeout(r,0));
+  }
+  /* last resort: overlapping tiles (code off-centre / several codes in one photo) */
+  for(const cr of qrTiles(w,h)){
+    if(performance.now()-t0>budget) break;
+    hit=await qrRunPass(src,{eng:zx?'zx':'js',r:cr,max:cr.max,min:cr.min,v:{stretch:true}});
+    if(hit) return hit;
     await new Promise(r=>setTimeout(r,0));
   }
   return null;
-}
-function qrOverlayResize(){
+}function qrOverlayResize(){
   const v=$('#qrVideo'), ov=$('#qrOverlay'); if(!v||!ov) return;
   const w=v.clientWidth, h=v.clientHeight;
   if(!w||!h) return;
@@ -1038,6 +1181,15 @@ function qrAcceptHit(hit){
 async function qrHandleText(text){
   return qrAcceptHit({text:text, format:'Text'});
 }
+function qrUpdateMirror(){
+  /* Mirror the PREVIEW (video + overlay) only for a front/user-facing camera.
+   * The rear camera is never mirrored, and decoding always reads the raw, unmirrored frame. */
+  const t=qrTrack(); const st=(t&&t.getSettings&&t.getSettings())||{};
+  let front=(st.facingMode==='user');
+  if(!st.facingMode&&t&&t.label) front=/front|user|facetime|selfie/i.test(t.label);
+  const stg=$('#qrStage'); if(stg) stg.classList.toggle('mirror',front);
+  return front;
+}
 function qrTrack(){ return qrStream&&qrStream.getVideoTracks()[0]; }
 async function qrApplyFocus(point){
   const track=qrTrack(); if(!track) return;
@@ -1048,7 +1200,8 @@ async function qrApplyFocus(point){
   if(point&&caps.pointsOfInterest){
     const v=$('#qrVideo');
     const r=v.getBoundingClientRect();
-    const x=Math.min(1,Math.max(0,(point.clientX-r.left)/r.width));
+    let x=Math.min(1,Math.max(0,(point.clientX-r.left)/r.width));
+    if($('#qrStage')&&$('#qrStage').classList.contains('mirror')) x=1-x;
     const y=Math.min(1,Math.max(0,(point.clientY-r.top)/r.height));
     adv.push({pointsOfInterest:[{x,y}]});
     if(caps.focusMode&&caps.focusMode.includes('single-shot')) adv.push({focusMode:'single-shot'});
@@ -1087,11 +1240,10 @@ async function qrToggleTorch(){
 }
 async function qrOpenCamera(){
   const tries=[
-    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:3840,max:7680},height:{ideal:2160,max:4320},focusMode:{ideal:'continuous'}}},
-    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920,max:4096},height:{ideal:1080,max:2160},focusMode:{ideal:'continuous'}}},
-    {audio:false,video:{facingMode:{exact:'environment'},width:{ideal:1920},height:{ideal:1080}}},
+    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},focusMode:{ideal:'continuous'}}},
+    {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720},focusMode:{ideal:'continuous'}}},
     {audio:false,video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}}},
-    {audio:false,video:{width:{ideal:1920},height:{ideal:1080}}},
+    {audio:false,video:{width:{ideal:1280},height:{ideal:720}}},
     {audio:false,video:true}
   ];
   let last=null;
@@ -1178,7 +1330,7 @@ async function qrStart(){
     $('#qrWrap').classList.remove('hidden');
     qrPaused=false; qrSetStill(null);
     await v.play();
-    await qrApplyMaxRes();
+    qrUpdateMirror();
     ensureZXing();
     await qrApplyFocus(null);
     v.onclick=(ev)=>qrApplyFocus(ev);
@@ -1201,6 +1353,7 @@ function qrStop(){
   if(qrTorchOn){ qrToggleTorch(); }
   if(qrStream){ qrStream.getTracks().forEach(t=>t.stop()); qrStream=null; }
   const v=$('#qrVideo'); if(v){ v.srcObject=null; v.onclick=null; v.classList.remove('hidden'); }
+  const stg=$('#qrStage'); if(stg) stg.classList.remove('mirror');
   qrSetStill(null);
   const w=$('#qrWrap'); if(w) w.classList.add('hidden');
   $('#qrZoomBox').classList.add('hidden');
@@ -1271,38 +1424,46 @@ async function qrFromFile(ev){
   ev.target.value='';
 }
 function qrFromPaste(){ const v=($('#qrPaste').value||'').trim(); if(!v) return; qrAcceptHit({text:v, format:'Text'}); }
+function qrAddBody(a){
+  return {kind:a.kind,name:a.name,issuer:a.issuer||'',account:a.account||'',secret:a.secret,counter:a.counter||0,digits:6,period:30};
+}
 async function qrAddOne(i){
-  const a=qrPending[i]; if(!a) return;
+  const a=qrPending[i]; if(!a||a.unsupported) return;
   $('#omsg').textContent='Adding…';
   try{
-    const j=await api('POST','/api/otp/add',{kind:a.kind,name:a.name,issuer:a.issuer||'',account:a.account||'',secret:a.secret,counter:a.counter||0,digits:6,period:30});
+    const j=await api('POST','/api/otp/add',qrAddBody(a));
     if(j&&j.ok){
       qrPending.splice(i,1);
+      window._otpAccounts=(window._otpAccounts||[]).concat([{}]);
       qrRenderResults();
       $('#omsg').textContent='Added '+qrAccountLabel(a);
       refresh();
-    }else $('#omsg').textContent='Add failed';
+    }else $('#omsg').textContent='Add failed'+(j&&j.error?': '+j.error:'');
   }catch(e){ $('#omsg').textContent='Add failed'; }
-}
-async function qrImportAll(){
+}async function qrImportAll(){
   if(!qrPending.length) return;
-  let ok=0, fail=0;
+  let ok=0, fail=0, full=false;
   $('#omsg').textContent='Adding…';
-  const batch=qrPending.slice();
-  for(const a of batch){
+  const keep=[];
+  for(const a of qrPending.slice()){
+    if(a.unsupported || full){ keep.push(a); continue; }
     try{
-      const j=await api('POST','/api/otp/add',{kind:a.kind,name:a.name,issuer:a.issuer||'',account:a.account||'',secret:a.secret,counter:a.counter||0,digits:6,period:30});
-      if(j&&j.ok) ok++; else fail++;
-    }catch(e){ fail++; }
+      const j=await api('POST','/api/otp/add',qrAddBody(a));
+      if(j&&j.ok) ok++;
+      else { fail++; keep.push(a); if(j&&j.error==='full') full=true; }
+    }catch(e){ fail++; keep.push(a); }
+    $('#omsg').textContent='Adding… '+ok+' done';
   }
-  qrPending=[]; qrSeen={};
+  qrPending=keep; qrSeen={}; keep.forEach(a=>{ qrSeen[a.kind+'|'+a.name+'|'+a.secret]=1; });
+  await refresh().catch(()=>{});
   qrRenderResults();
-  $('#omsg').textContent='Added '+ok+(fail?(' · failed '+fail):'');
-  refresh();
-}
-if(!window.isSecureContext) $('#httpsHint').classList.remove('hidden');
+  $('#omsg').textContent='Added '+ok+(fail?(' · failed '+fail):'')+(full?' · device is full ('+(window._otpMax||30)+' max)':'')
+    +(keep.length?' · '+keep.length+' left in the list':'');
+}if(!window.isSecureContext) $('#httpsHint').classList.remove('hidden');
 document.addEventListener('visibilitychange',()=>{ if(document.hidden){ qrBusy=false; } });
-api('GET','/api/status').then(()=>{showApp();refresh()}).catch(()=>showLogin());
+{const sp0=api('GET','/api/status');
+sp0.then(()=>{showApp()}).catch(()=>showLogin());
+refresh(sp0).catch(()=>{});}
 </script>
 </body>
 </html>

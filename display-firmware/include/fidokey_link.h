@@ -2,20 +2,54 @@
 
 #include <Arduino.h>
 #include <array>
+#include <string.h>
+
+// Fixed-capacity, heap-free string for the per-account fields. 30 accounts
+// used to hold ~180 Arduino Strings per FidokeyState copy (4-5 copies live at
+// once, re-allocated on every status frame), which ate ~28 KB of the CYD's
+// ~105 KB heap and fragmented it. Copies are now plain memcpy, no malloc.
+template <size_t N>
+struct FixedStr {
+  char buf[N] = {};
+  FixedStr() = default;
+  FixedStr &operator=(const char *s) { set(s); return *this; }
+  FixedStr &operator=(const String &s) { set(s.c_str()); return *this; }
+  void set(const char *s) {
+    if (!s) s = "";
+    size_t n = strnlen(s, N - 1);
+    // Do not cut a UTF-8 sequence in half when the source is longer.
+    if (s[n] != '\0')
+      while (n > 0 && (static_cast<uint8_t>(s[n]) & 0xC0) == 0x80) --n;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+  }
+  const char *c_str() const { return buf; }
+  size_t length() const { return strnlen(buf, N); }
+  bool isEmpty() const { return buf[0] == '\0'; }
+  void clear() { buf[0] = '\0'; }
+  bool operator==(const char *s) const { return strcmp(buf, s ? s : "") == 0; }
+  bool operator!=(const char *s) const { return !(*this == s); }
+  template <size_t M>
+  bool operator==(const FixedStr<M> &o) const { return strcmp(buf, o.buf) == 0; }
+};
+
+constexpr int kFidokeyMaxAccounts = 70;  // must match TOTP_MAX_ACCOUNTS on the S3
 
 struct FidokeyAccount {
-  String name;
-  String issuer;
-  String account;
-  String otp;
-  String kind;
-  String algo;
-  int digits = 6;
-  int period = 30;
-  int idx = -1;
-  // TOTP code freshness: unix second after which `otp` is no longer valid
+  // When the S3 sends only a combined "name" (no issuer/account labels) it is
+  // stored in 'account'; the UI shows account as the fallback anyway.
+  FixedStr<40> issuer;   // S3 caps issuer at 39 bytes
+  FixedStr<48> account;  // S3 caps account/name at 47 bytes
+  FixedStr<12> otp;      // up to 10 digits
+  FixedStr<8> kind;      // "totp" / "hotp"
+  FixedStr<8> algo;      // "SHA1" / "SHA256" / "SHA512"
+  int16_t digits = 6;
+  int16_t period = 30;
+  int16_t idx = -1;
+  // TOTP code freshness: unix second after which the code is no longer valid
   // (0 = no expiry known, e.g. HOTP). The UI blanks the code once it passes.
   int64_t otpExpireUnix = 0;
+  bool used() const { return !issuer.isEmpty() || !account.isEmpty(); }
 };
 
 struct FidokeyNetwork {
@@ -84,12 +118,19 @@ struct FidokeyState {
   bool resetComplete = false;
   bool pinCustom = false;
   int resetCountdown = -1;   // -1 hidden, 10..1 seconds left, 0 = release BOOT
+  // SUR-65 firmware update progress from the S3 ("OTA n"): -2 = none, 0..100 = percent,
+  // 101 = installed, restarting. otaMs = time of the last OTA message.
+  int otaState = -2;
+  uint32_t otaMs = 0;
+  uint32_t otaSeq = 0;
   int batteryPercent = -1;
   float batteryVoltage = 0.0f;
   int rssi = 0;
   int otpCount = 0;
   bool typeEnter = true;
   int pinRetries = 0;
+  bool locked = false;      // S3 FIDO root locked: show the boot-unlock screen
+  bool unlockWait = false;  // a browser request is waiting for the unlock
   String firmwareVersion;
   int64_t unixTime = 0;
   String ip;
@@ -99,7 +140,9 @@ struct FidokeyState {
   uint32_t nonce = 0;
   String controllerName;
   String notice;
-  std::array<FidokeyAccount, 30> accounts;
+  // SUR-65: S3 holds up to 70 OTP accounts (otpstore partition); lists above
+  // 30 arrive paged ("acc_off"/"acc_tot") and are merged here.
+  std::array<FidokeyAccount, kFidokeyMaxAccounts> accounts;
   std::array<FidokeyNetwork, 5> networks;
   int networkCount = 0;
   std::array<FidokeyNetwork, 5> savedWifi;
@@ -108,7 +151,7 @@ struct FidokeyState {
   int bleDeviceCount = 0;
   std::array<BleDevice, 8> bleBonds;
   int bleBondCount = 0;
-  std::array<BleDevice, 2> blePeers;
+  std::array<BleDevice, 3> blePeers;
   int blePeerCount = 0;
   uint32_t lastStatusMs = 0;
   uint32_t lastCdMs = 0;       // last reset-countdown frame (freshness)
@@ -178,6 +221,10 @@ class FidokeyLink {
   bool changePin(const String &oldPin, const String &newPin);
   bool sendReady();
   bool setPin(const String &newPin);
+  // Boot unlock: sends {"cmd":"unlock","pin":...}. The frame is built in a
+  // stack buffer (no String/ArduinoJson copies) and zeroized after writing.
+  bool unlock(const char *pin);
+  bool lockKey();
   bool takeResetComplete();
   bool connected() const;
   bool hasPending() const;

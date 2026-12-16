@@ -1,13 +1,14 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define BLE_CTRL_MAX_CONN 2
+#define BLE_CTRL_MAX_CONN 3
 #define BLE_CTRL_SCAN_MAX 12
 #define BLE_CTRL_BOND_MAX 8
 
@@ -52,7 +53,6 @@ esp_err_t ble_ctrl_enable(bool on);
 esp_err_t ble_ctrl_advertise(bool on);
 esp_err_t ble_ctrl_set_name(const char *name);
 void ble_ctrl_get_status(ble_status_t *out);
-esp_err_t ble_ctrl_set_display_status(const char *json);
 bool ble_ctrl_take_display_approval(uint32_t *nonce);
 bool ble_ctrl_take_display_rejection(uint32_t *nonce);
 
@@ -65,6 +65,9 @@ esp_err_t ble_ctrl_forget(const char *addr);
 esp_err_t ble_ctrl_pair_reply(bool accept);
 esp_err_t ble_ctrl_pair_passkey(uint32_t passkey);
 void ble_ctrl_poll(void);
+/* FIDO GATT service (0xFFFD) helpers used by ctapble.c. */
+int ble_ctrl_fido_notify(uint16_t conn, const uint8_t *data, size_t len);
+size_t ble_ctrl_fido_frag_len(uint16_t conn);
 
 #ifdef __cplusplus
 }

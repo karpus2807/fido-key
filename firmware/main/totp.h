@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define TOTP_MAX_ACCOUNTS 30
+#define TOTP_MAX_ACCOUNTS 70  /* SUR-65: otpstore partition (legacy NVS store held 30) */
 #define TOTP_NAME_LEN     16
 #define TOTP_ISSUER_LEN   40
 #define TOTP_ACCOUNT_LEN  48
@@ -41,6 +41,8 @@ typedef struct {
 } totp_label_t;
 
 esp_err_t totp_store_init(void);
+/* Usable slots right now: 70 on otpstore, 30 if it fell back to the legacy store. */
+int totp_store_max(void);
 int totp_store_count(void);
 bool totp_store_get(int idx, totp_account_t *out);
 esp_err_t totp_store_add(const char *name, const char *base32_secret); /* TOTP */

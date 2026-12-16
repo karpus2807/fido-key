@@ -25,11 +25,16 @@
 #include "tinyusb_default_config.h"
 #include "class/hid/hid_device.h"
 #include "ctaphid.h"
+#include "ctapble.h"
+#include "ble_hid.h"
+#include "diag.h"
 #include "fido_crypto.h"
 #include "fido_pin.h"
 #include "totp.h"
-#include "lab_console.h"
+#include "ota_update.h"
+#include "nvs_stagea.h"
 #include "atecc.h"
+#include "fk_secure.h"
 #include "i2c_bus.h"
 #include "admin_store.h"
 #include "battery.h"
@@ -141,7 +146,46 @@ static int totp_display_code(const totp_account_t *acc) {
     return totp_code_now(acc, totp_time_unix());
 }
 
+static const ctaphid_t *hid_usb_for_status;   /* USB CTAPHID instance (set in app_main) */
+/* SUR-61: net/BLE status snapshot, refreshed at most every 250 ms (or on a
+ * forced update) instead of on every 10 ms main-loop pass. USB/HID handling
+ * does not depend on it. */
+#define STATUS_READ_MS 250u
+static net_status_t s_net_snap;
+static ble_status_t s_ble_snap;
+static uint32_t s_snap_ms;
+static bool s_snap_valid;
+static void refresh_status_snap(uint32_t now_ms, bool force) {
+    if (!force && s_snap_valid && (uint32_t)(now_ms - s_snap_ms) < STATUS_READ_MS) return;
+    net_mgr_get_status(&s_net_snap);
+    ble_ctrl_get_status(&s_ble_snap);
+    s_snap_ms = now_ms;
+    s_snap_valid = true;
+}
+
+/* SUR-65: up to 30 accounts go in one status frame (unchanged format). More
+ * than 30 are paged, ACC_PAGE per frame, with "acc_off"/"acc_tot" so the
+ * display can merge them; each page waits until the previous frame left. */
+#define ACC_SINGLE_MAX 30
+#define ACC_PAGE 20
+static int s_acc_page_next = -1;      /* next page offset (in used-account order) */
+static bool s_last_frame_had_acc;
+static bool s_force_pending;
+
 static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, bool force) {
+    static bool s_waiting;
+    static uint32_t s_wait_since;
+    if (s_last_frame_had_acc && uart_link_status_pending()) {
+        /* Do not overwrite an unsent account page; give up after 500 ms so a
+         * stalled/absent UART task can never stop status updates. */
+        if (!s_waiting) { s_waiting = true; s_wait_since = now_ms; }
+        if ((uint32_t)(now_ms - s_wait_since) < 500u) {
+            if (force) s_force_pending = true;
+            return;
+        }
+    }
+    s_waiting = false;
+    if (s_force_pending) { force = true; s_force_pending = false; }
     static uint32_t last_update;
     static bool last_usb, last_pending, last_wifi, last_sta, last_ble, last_ble_en, last_ble_adv, last_ble_scan;
     static int last_ap_clients, last_ble_count, last_pair_mode;
@@ -153,10 +197,22 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
     net_status_t net;
     ble_status_t ble;
     bat_status_t bat;
-    net_mgr_get_status(&net);
-    ble_ctrl_get_status(&ble);
+    refresh_status_snap(now_ms, force);
+    net = s_net_snap;
+    ble = s_ble_snap;
 
-    bool pending = hid && hid->waiting_for_touch;
+    ctaphid_t *bh = ble_hid_ctaphid();
+    const bool bh_pending = !(hid && hid->waiting_for_touch) && bh && bh->waiting_for_touch;
+    if (bh_pending) hid = bh;   /* show the BLE-HID request like a USB one */
+    const bool usb_pending = hid && hid->waiting_for_touch;
+    const bool ble_pending = !usb_pending && ctapble_waiting_for_touch();
+    bool pending = usb_pending || ble_pending;
+    /* Boot unlock: the display shows its lock screen while "locked". */
+    const bool locked = fp_lab_pin_is_set() && !fc_is_unlocked();
+    const ctaphid_t *uh = hid_usb_for_status;
+    const bool unlock_wait = (uh && uh->waiting_for_unlock) || (bh && bh->waiting_for_unlock) ||
+                             ctapble_waiting_for_unlock();
+    static bool last_locked, last_unlock_wait;
     bool wifi = net.ap_up || net.sta_got_ip;
     const int64_t now_unix = totp_time_is_set() ? totp_time_unix() : 0;
     const int64_t otp_window = now_unix > 0 ? (now_unix / TOTP_PERIOD_SEC) : -1;
@@ -164,16 +220,18 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
     const int otp_count_now = totp_store_count();
     const uint32_t lbl_rev_now = totp_store_label_rev();
     const bool accounts_dirty = (otp_count_now != last_otp_count) || (lbl_rev_now != last_lbl_rev);
-    if (!force && !otp_roll && !accounts_dirty && last_update && last_usb == usb &&
-        last_pending == pending &&
+    if (!force && !otp_roll && !accounts_dirty && s_acc_page_next < 0 && last_update && last_usb == usb &&
+        last_pending == pending && last_locked == locked && last_unlock_wait == unlock_wait &&
         last_wifi == wifi && last_sta == net.sta_got_ip && last_ap_clients == net.ap_clients &&
         last_ble == ble.connected && last_ble_en == ble.enabled && last_ble_adv == ble.advertising &&
         last_ble_scan == ble.scanning && last_ble_count == ble.conn_count &&
         last_pair_mode == (int)ble.pair_mode && last_ble_seq == ble.seq &&
         (uint32_t)(now_ms - last_update) < 750u) return;
     last_update = now_ms;
-    const bool include_accounts = force || otp_roll || accounts_dirty;
-    if (include_accounts) {
+    const bool accounts_req = force || otp_roll || accounts_dirty;
+    if (accounts_req) s_acc_page_next = 0;
+    const bool include_accounts = s_acc_page_next >= 0;
+    if (accounts_req) {
         last_otp_window = otp_window;
         last_lbl_rev = lbl_rev_now;
         last_otp_count = otp_count_now;
@@ -182,6 +240,9 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
     battery_get(&bat);
     last_usb = usb;
     last_pending = pending;
+    if (locked != last_locked || !last_update) ESP_LOGI(TAG, "FIDO key %s", locked ? "LOCKED (unlock on display)" : "unlocked");
+    last_locked = locked;
+    last_unlock_wait = unlock_wait;
     last_wifi = wifi;
     last_sta = net.sta_got_ip;
     last_ap_clients = net.ap_clients;
@@ -192,14 +253,16 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
     last_ble_count = ble.conn_count;
     last_pair_mode = (int)ble.pair_mode;
     last_ble_seq = ble.seq;
-    uint8_t operation = pending ? hid->buffer[0] : 0;
-    uint32_t nonce = pending ? hid->approval_nonce : 0;
-    int elapsed = pending ? (int)((uint32_t)(now_ms - hid->started_ms) / 1000u) : 0;
+    /* Same display approval for both transports (USB has priority). */
+    uint8_t operation = usb_pending ? hid->buffer[0] : (ble_pending ? ctapble_pending_op() : 0);
+    uint32_t nonce = usb_pending ? hid->approval_nonce : (ble_pending ? ctapble_approval_nonce() : 0);
+    uint32_t started = usb_pending ? hid->started_ms : (ble_pending ? ctapble_started_ms() : now_ms);
+    int elapsed = pending ? (int)((uint32_t)(now_ms - started) / 1000u) : 0;
 
     cJSON *root = cJSON_CreateObject();
     if (!root) return;
     cJSON_AddStringToObject(root, "fw", "0.7");
-    cJSON_AddNumberToObject(root, "uptime", (double)(esp_timer_get_time() / 1000000ULL));
+    /* "uptime" and "display_link" were dropped: the display filtered them out anyway. */
     cJSON_AddBoolToObject(root, "usb", usb);
     cJSON_AddBoolToObject(root, "ble", ble.connected);
     cJSON_AddBoolToObject(root, "ble_enabled", ble.enabled);
@@ -216,11 +279,18 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
     cJSON_AddBoolToObject(root, "pin_set", fp_lab_pin_is_set());
     cJSON_AddBoolToObject(root, "pin_custom", s_pin_custom);
     cJSON_AddNumberToObject(root, "pin_retries", fp_lab_pin_retries());
+    cJSON_AddBoolToObject(root, "locked", locked);
+    cJSON_AddBoolToObject(root, "unlock_wait", unlock_wait);
     cJSON_AddNumberToObject(root, "time", totp_time_is_set() ? (double)totp_time_unix() : 0);
-    cJSON_AddNumberToObject(root, "display_link", 1);
     {
         cJSON *sej = cJSON_AddObjectToObject(root, "atecc");
-        if (sej) cJSON_AddBoolToObject(sej, "present", atecc_ready());
+        if (sej) {
+            cJSON_AddBoolToObject(sej, "present", atecc_ready());
+            /* Lock bytes are read by atecc_init() before the main loop sends the
+             * first status frame, so "locked" is valid from the very first frame. */
+            cJSON_AddBoolToObject(sej, "locked", atecc_config_locked() && atecc_data_locked());
+            cJSON_AddBoolToObject(sej, "provisioned", fk_chip_provisioned());
+        }
     }
 
     cJSON *batj = cJSON_AddObjectToObject(root, "bat");
@@ -247,7 +317,9 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
         const char *ip = net.sta_got_ip ? net.sta_ip : net.ap_ip;
         cJSON_AddBoolToObject(netj, "ap", net.ap_up);
         cJSON_AddBoolToObject(netj, "sta", net.sta_got_ip);
-        cJSON_AddBoolToObject(netj, "sta_on", net.sta_ssid[0] != 0);
+        /* SUR-61: "connecting" only when station mode is enabled, the radio is in STA
+         * mode and not yet associated. A saved SSID alone is not "on". */
+        cJSON_AddBoolToObject(netj, "sta_on", net.sta_enabled && net.sta_up && net.sta_ssid[0] != 0);
         cJSON_AddBoolToObject(netj, "sta_en", net.sta_enabled);
         cJSON_AddNumberToObject(netj, "ap_clients", net.ap_clients);
         cJSON_AddStringToObject(netj, "ip", ip ? ip : "");
@@ -344,10 +416,14 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
 
     if (include_accounts) {
         cJSON *accounts = cJSON_AddArrayToObject(root, "accounts");
-        int added = 0;
-        for (int i = 0; accounts && i < TOTP_MAX_ACCOUNTS && added < TOTP_MAX_ACCOUNTS; ++i) {
+        const bool paged = otp_count_now > ACC_SINGLE_MAX;
+        const int page_start = paged ? s_acc_page_next : 0;
+        const int page_max = paged ? ACC_PAGE : TOTP_MAX_ACCOUNTS;
+        int added = 0, used_seen = 0;
+        for (int i = 0; accounts && i < TOTP_MAX_ACCOUNTS && added < page_max; ++i) {
             totp_account_t acc;
             if (!totp_store_get(i, &acc)) continue;
+            if (used_seen++ < page_start) { mbedtls_platform_zeroize(&acc, sizeof(acc)); continue; }
             cJSON *item = cJSON_CreateObject();
             if (!item) break;
             totp_label_t lbl;
@@ -378,42 +454,39 @@ static void update_display_status(ctaphid_t *hid, bool usb, uint32_t now_ms, boo
             }
             cJSON_AddItemToArray(accounts, item);
             added++;
+            mbedtls_platform_zeroize(&acc, sizeof(acc));
+        }
+        if (paged) {
+            cJSON_AddNumberToObject(root, "acc_off", page_start);
+            cJSON_AddNumberToObject(root, "acc_tot", otp_count_now);
+            const int next_off = page_start + added;
+            s_acc_page_next = (added > 0 && next_off < otp_count_now) ? next_off : -1;
+        } else {
+            s_acc_page_next = -1;
         }
     }
 
     char *json = cJSON_PrintUnformatted(root);
     if (!json) { cJSON_Delete(root); return; }
-    /* BLE copy: same frame minus OTP codes and the approval nonce. Nothing on
-     * BLE consumes them (approvals come only from the UART display), and the
-     * characteristic is readable by any bonded central. UART is unchanged. */
-    char *ble_json = NULL;
-    {
-        cJSON *rq = cJSON_GetObjectItemCaseSensitive(root, "request");
-        if (cJSON_IsObject(rq)) cJSON_DeleteItemFromObjectCaseSensitive(rq, "nonce");
-        cJSON *acc = cJSON_GetObjectItemCaseSensitive(root, "accounts");
-        cJSON *it = NULL;
-        if (cJSON_IsArray(acc)) {
-            cJSON_ArrayForEach(it, acc) {
-                if (cJSON_IsObject(it)) cJSON_DeleteItemFromObjectCaseSensitive(it, "otp");
-            }
-        }
-        ble_json = cJSON_PrintUnformatted(root);
-    }
     cJSON_Delete(root);
     size_t jlen = strlen(json);
     if (include_accounts) {
-        ESP_LOGI(TAG, "display status %u B (accounts+codes)", (unsigned)jlen);
-    }
-    if (ble_json) {
-        (void)ble_ctrl_set_display_status(ble_json);
-        mbedtls_platform_zeroize(ble_json, strlen(ble_json));
-        cJSON_free(ble_json);
+        ESP_LOGD(TAG, "display status %u B (accounts+codes)", (unsigned)jlen);
     }
     esp_err_t st = uart_link_set_status(json);
+    s_last_frame_had_acc = include_accounts && st == ESP_OK;
+    if (st != ESP_OK) s_acc_page_next = -1;
     if (st != ESP_OK) {
         ESP_LOGW(TAG, "display status drop %s len=%u", esp_err_to_name(st), (unsigned)jlen);
     }
     cJSON_free(json);
+}
+
+static bool any_waiting(const ctaphid_t *usb) {
+    const ctaphid_t *bh = ble_hid_ctaphid();
+    return (usb && (usb->waiting_for_touch || usb->waiting_for_unlock)) ||
+           (bh && (bh->waiting_for_touch || bh->waiting_for_unlock)) ||
+           ctapble_waiting_for_touch() || ctapble_waiting_for_unlock();
 }
 
 static void usb_send(const uint8_t frame[CTAPHID_FRAME_SIZE],void *ctx) {
@@ -425,7 +498,7 @@ static void usb_send(const uint8_t frame[CTAPHID_FRAME_SIZE],void *ctx) {
         TickType_t d = pdMS_TO_TICKS(1);
         vTaskDelay(d ? d : 1); /* at least one tick (100 Hz tick gives 0 otherwise) */
     }
-    ESP_LOGW(TAG,"USB TX timeout: host desconectado u ocupado");
+    ESP_LOGW(TAG,"USB TX timeout: host disconnected or busy");
 }
 
 static bool s_otp_mode;
@@ -466,8 +539,9 @@ static void otp_autosubmit(void) {
     }
 }
 
-#define FIDO_DEFAULT_PIN "CHANGE_ME_DEFAULT_PIN"
-#define FIDO_LEGACY_PIN  "CHANGE_ME_LEGACY_PIN"
+/* The lab default PIN comes from the encrypted defaults blob (fk_secure.h); NULL while
+ * the blob is locked (chip not provisioned or missing). */
+static const char *fido_default_pin(void) { return fk_default(FK_DEF_FIDO_PIN); }
 
 /* Custom PIN = a PIN is configured AND it is not the lab default.
  * Checked by trial-unwrapping the stored record with the default PIN's hash:
@@ -475,7 +549,13 @@ static void otp_autosubmit(void) {
 /* Set path from the default state: first-time set if no PIN, else change from the default. */
 static esp_err_t set_pin_from_lab_default(const char *new_pin) {
     if (!fp_lab_pin_is_set()) return fp_lab_set_pin(new_pin);
-    return fp_lab_change_pin(FIDO_DEFAULT_PIN, new_pin);
+    /* Non-mutating trial unwraps pick the current default (new or previous), so a wrong
+     * guess never costs a PIN retry. */
+    const char *def = fido_default_pin();
+    const char *old = fk_default(FK_DEF_FIDO_LEGACY_PIN);
+    const char *cur = (def && fp_lab_pin_matches(def)) ? def : (old && fp_lab_pin_matches(old)) ? old : NULL;
+    if (!cur) return ESP_ERR_INVALID_STATE;
+    return fp_lab_change_pin(cur, new_pin);
 }
 
 /* Custom = the user has set their own PIN. Read from the persisted NVS flag
@@ -492,7 +572,9 @@ static void pin_custom_refresh(void) {
 
 static void pin_custom_probe_task(void *arg) {
     (void)arg;
-    bool custom = !fp_lab_pin_matches(FIDO_DEFAULT_PIN);
+    const char *def = fido_default_pin();
+    const char *old = fk_default(FK_DEF_FIDO_LEGACY_PIN);
+    bool custom = !((def && fp_lab_pin_matches(def)) || (old && fp_lab_pin_matches(old)));
     fp_lab_custom_set(custom);
     s_pin_custom = custom;
     ESP_LOGI(TAG, "FIDO PIN state probed: %s", custom ? "custom" : "lab default");
@@ -500,8 +582,12 @@ static void pin_custom_probe_task(void *arg) {
 }
 
 
-/* ---- Display PIN-change worker (keeps the FIDO loop responsive) ---- */
-typedef struct { char old_pin[73]; char new_pin[73]; } pin_job_t;
+/* ---- Display PIN worker (keeps the FIDO loop responsive) ----
+ * PIN change, boot unlock (PBKDF2 ~seconds) and lock all run here so the main
+ * loop keeps sending CTAPHID keepalives and never blocks on fc_state_lock. */
+enum { PIN_JOB_CHANGE = 0, PIN_JOB_UNLOCK = 1, PIN_JOB_LOCK = 2 };
+typedef struct { uint8_t kind; char old_pin[73]; char new_pin[73]; } pin_job_t;
+typedef struct { uint8_t kind; esp_err_t err; } pin_res_t;
 static QueueHandle_t s_pin_job_q;
 static QueueHandle_t s_pin_res_q;
 static void pin_worker_task(void *arg) {
@@ -509,33 +595,38 @@ static void pin_worker_task(void *arg) {
     pin_job_t job;
     for (;;) {
         if (xQueueReceive(s_pin_job_q, &job, portMAX_DELAY) == pdTRUE) {
-            esp_err_t e = fp_lab_change_pin(job.old_pin, job.new_pin);
+            pin_res_t r = {.kind = job.kind, .err = ESP_OK};
+            if (job.kind == PIN_JOB_UNLOCK) r.err = fp_lab_unlock(job.new_pin);
+            else if (job.kind == PIN_JOB_LOCK) fp_lab_lock();
+            else r.err = fp_lab_change_pin(job.old_pin, job.new_pin);
             mbedtls_platform_zeroize(&job, sizeof(job));
-            (void)xQueueSend(s_pin_res_q, &e, portMAX_DELAY);
+            (void)xQueueSend(s_pin_res_q, &r, portMAX_DELAY);
         }
     }
 }
-static bool pin_worker_submit(const char *old_pin, const char *new_pin) {
+static bool pin_worker_submit(uint8_t kind, const char *old_pin, const char *new_pin) {
     if (!s_pin_job_q) {
         s_pin_job_q = xQueueCreate(1, sizeof(pin_job_t));
-        s_pin_res_q = xQueueCreate(1, sizeof(esp_err_t));
+        s_pin_res_q = xQueueCreate(1, sizeof(pin_res_t));
         if (!s_pin_job_q || !s_pin_res_q) return false;
         if (xTaskCreate(pin_worker_task, "pin_worker", 8192, NULL, 4, NULL) != pdPASS) return false;
     }
     pin_job_t job;
     memset(&job, 0, sizeof(job));
-    strncpy(job.old_pin, old_pin, sizeof(job.old_pin) - 1);
-    strncpy(job.new_pin, new_pin, sizeof(job.new_pin) - 1);
+    job.kind = kind;
+    if (old_pin) strncpy(job.old_pin, old_pin, sizeof(job.old_pin) - 1);
+    if (new_pin) strncpy(job.new_pin, new_pin, sizeof(job.new_pin) - 1);
     bool ok = xQueueSend(s_pin_job_q, &job, 0) == pdTRUE;
     mbedtls_platform_zeroize(&job, sizeof(job));
     return ok;
 }
-static bool pin_worker_take_result(esp_err_t *e) {
+static bool pin_worker_take_result(pin_res_t *r) {
     if (!s_pin_res_q) return false;
-    return xQueueReceive(s_pin_res_q, e, 0) == pdTRUE;
+    return xQueueReceive(s_pin_res_q, r, 0) == pdTRUE;
 }
 
 void app_main(void) {
+    ota_update_boot_check();   /* SUR-65: slot/state log + app-level rollback */
     esp_reset_reason_t rr = esp_reset_reason();
     ESP_LOGW(TAG, "reset reason=%d (1=power 3=SW 9=brownout 14=USB)", (int)rr);
     if (rr == ESP_RST_BROWNOUT) {
@@ -563,17 +654,19 @@ void app_main(void) {
              (int)PIN_USER_PRESENCE, UP_PRESSED_LEVEL ? "high" : "low");
 
     usb_incoming=xQueueCreate(32,CTAPHID_FRAME_SIZE);
-    if (!usb_incoming) {ESP_LOGE(TAG,"Sin RAM para USB RX");abort();}
+    if (!usb_incoming) {ESP_LOGE(TAG,"Out of memory for USB RX");abort();}
 
     bootloader_random_enable();
     /* nvs_flash may already be inited by fc_init; ensure base partition ready first */
     /* NVS holds the root key, PIN and OTP secrets: it is NEVER erased automatically.
      * Only an explicit user-triggered factory reset (factory_reset.c) may erase it. */
-    esp_err_t nvs_e = nvs_flash_init();
+    /* Stage A: encrypted NVS (HMAC) plus the one-time verified copy from the
+     * plaintext partitions. Must run before anything else opens NVS. */
+    esp_err_t nvs_e = nvs_stagea_init();
     if (nvs_e != ESP_OK) {
         ESP_LOGE(TAG, "NVS init failed (%s); NOT erasing, retrying once", esp_err_to_name(nvs_e));
         vTaskDelay(pdMS_TO_TICKS(200));
-        nvs_e = nvs_flash_init();
+        nvs_e = nvs_stagea_init();
     }
     if (nvs_e != ESP_OK) {
         /* Safe halt: no FIDO/TOTP/web, no writes, NVS contents left intact for recovery. */
@@ -609,9 +702,10 @@ void app_main(void) {
 
     /* Secure element detection only (read-only: no lock/write/genkey). */
     if (atecc_init() != ESP_OK) ESP_LOGW(TAG, "ATECC608B not available");
+    fk_secure_init();   /* chip-derived keys + defaults blob; never writes the chip */
 
     if(!fc_init()){
-        ESP_LOGE(TAG,"Error en NVS: NO se borran secretos automáticamente");
+        ESP_LOGE(TAG,"NVS error: secrets are NOT erased automatically");
         abort();
     }
     fp_init();
@@ -620,8 +714,10 @@ void app_main(void) {
     ESP_ERROR_CHECK(admin_store_init());
 
     /* Default / migrate FIDO clientPIN (lab) */
-    if (!fp_lab_pin_is_set()) {
-        if (fp_lab_set_pin(FIDO_DEFAULT_PIN) == ESP_OK) {
+    if (!fp_lab_pin_is_set() && !fido_default_pin()) {
+        ESP_LOGW(TAG, "no FIDO PIN and the defaults are locked: set a PIN from the display or the browser");
+    } else if (!fp_lab_pin_is_set()) {
+        if (fp_lab_set_pin(fido_default_pin()) == ESP_OK) {
             fp_lab_custom_set(false);
             ESP_LOGW(TAG, "FIDO PIN set to the lab default; change it before real use");
         }
@@ -641,14 +737,16 @@ void app_main(void) {
         ESP_LOGI(TAG, "FIDO PIN state: %s", s_pin_custom ? "custom" : "lab default");
     }
 
-    lab_console_start();
-
     if (net_mgr_start() != ESP_OK) ESP_LOGW(TAG, "WiFi/net start failed");
     else if (web_admin_start() != ESP_OK) ESP_LOGW(TAG, "web admin start failed");
+    ota_update_start_health_timer();
+    ctapble_init();
+    ble_hid_init();
     if (ble_ctrl_init() != ESP_OK) ESP_LOGW(TAG, "BLE init failed");
     else ESP_LOGI(TAG, "BLE stack ready (off until enabled)");
     ctaphid_t hid;
     ctaphid_init(&hid,usb_send,rnd32,NULL);
+    hid_usb_for_status = &hid;
 
     tinyusb_config_t cfg=TINYUSB_DEFAULT_CONFIG();
     cfg.descriptor.full_speed_config=fido_config_desc;
@@ -667,25 +765,35 @@ void app_main(void) {
             static uint32_t last_heap_ms;
             if (!last_heap_ms || (uint32_t)(now - last_heap_ms) >= 5000u) {
                 last_heap_ms = now;
-                ESP_LOGI(TAG, "heap int=%u min_int=%u psram=%u",
+                ble_status_t hb;
+                ble_ctrl_get_status(&hb);
+                ESP_LOGI(TAG, "heap int=%u min_int=%u maxblk=%u psram=%u ble_on=%d adv=%d conns=%d",
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                          (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                         (int)hb.enabled, (int)hb.advertising, (int)hb.conn_count);
             }
         }
-        bool usb=tud_mounted();
+        {
+            static bool diag_done;
+            if (!diag_done && now > 60000u) { diag_done = true; diag_log_mem("60s"); }
+        }
+        bool usb=tud_mounted() && !tud_suspended();   /* mounted stays true after the cable is pulled */
         bool usb_changed = (usb != was_usb);
         was_usb = usb;
         update_display_status(&hid, usb, now, usb_changed);
         {
-            bat_status_t led_bat;
-            ble_status_t led_ble;
-            battery_get(&led_bat);
-            ble_ctrl_get_status(&led_ble);
-            const bool ble_pairing = led_ble.pair_mode != BLE_PAIR_NONE;
+            static bat_status_t led_bat;
+            static uint32_t led_bat_ms;
+            if (!led_bat_ms || (uint32_t)(now - led_bat_ms) >= STATUS_READ_MS) {
+                led_bat_ms = now ? now : 1;
+                battery_get(&led_bat);
+            }
+            const bool ble_pairing = s_ble_snap.pair_mode != BLE_PAIR_NONE;
             const bool battery_low = led_bat.percent >= 0 && led_bat.percent <= 15 &&
                                      led_bat.state == BAT_DISCHARGING;
-            led_ctrl_update(hid.waiting_for_touch, ble_pairing, battery_low, now);
+            led_ctrl_update(any_waiting(&hid), ble_pairing, battery_low, now);
         }
         ble_ctrl_poll();
 
@@ -693,17 +801,27 @@ void app_main(void) {
             ctaphid_receive(&hid,rx,now);
         }
         ctaphid_tick(&hid,now);
+        ctapble_poll(now);   /* BLE FIDO requests: same engine, one at a time */
+        ble_hid_poll(now);   /* BLE HID (HOGP) CTAPHID: like a second USB key */
 
         uint32_t display_nonce = 0;
         if (uart_link_take_approval(&display_nonce)) {
             if (ctaphid_touch_for_nonce(&hid, display_nonce, now))
                 ESP_LOGI(TAG, "UART display approved nonce=%lu", (unsigned long)display_nonce);
+            else if (ble_hid_ctaphid() && ctaphid_touch_for_nonce(ble_hid_ctaphid(), display_nonce, now))
+                ESP_LOGI(TAG, "UART display approved BLE-HID nonce=%lu", (unsigned long)display_nonce);
+            else if (display_nonce && ctapble_touch_for_nonce(display_nonce, now))
+                ESP_LOGI(TAG, "UART display approved BLE nonce=%lu", (unsigned long)display_nonce);
             else
                 ESP_LOGW(TAG, "stale UART approval nonce=%lu", (unsigned long)display_nonce);
         }
         if (uart_link_take_rejection(&display_nonce)) {
             if (ctaphid_reject_for_nonce(&hid, display_nonce))
                 ESP_LOGI(TAG, "UART display rejected nonce=%lu", (unsigned long)display_nonce);
+            else if (ble_hid_ctaphid() && ctaphid_reject_for_nonce(ble_hid_ctaphid(), display_nonce))
+                ESP_LOGI(TAG, "UART display rejected BLE-HID nonce=%lu", (unsigned long)display_nonce);
+            else if (ctapble_reject_for_nonce(display_nonce))
+                ESP_LOGI(TAG, "UART display rejected BLE nonce=%lu", (unsigned long)display_nonce);
             else
                 ESP_LOGW(TAG, "stale UART rejection nonce=%lu", (unsigned long)display_nonce);
         }
@@ -711,13 +829,13 @@ void app_main(void) {
         if (uart_link_take_wifi(&display_enabled)) {
             esp_err_t e = net_mgr_ap_set(NULL, NULL, display_enabled);
             ESP_LOGI(TAG, "display set SoftAP %d result=%d", display_enabled, e);
-            display_notice(display_enabled ? "S3 SoftAP on" : "S3 SoftAP off", e != ESP_OK);
+            if (e != ESP_OK) display_notice("Could not change the S3 hotspot", true);
             update_display_status(&hid, usb, now, true);
         }
         if (uart_link_take_sta(&display_enabled)) {
             esp_err_t e = net_mgr_sta_enable(display_enabled);
             ESP_LOGI(TAG, "display set station Wi-Fi %d result=%d", display_enabled, e);
-            display_notice(display_enabled ? "S3 station Wi-Fi on" : "S3 station Wi-Fi off", e != ESP_OK);
+            if (e != ESP_OK) display_notice("Could not change S3 station Wi-Fi", true);
             update_display_status(&hid, usb, now, true);
         }
         {
@@ -736,7 +854,7 @@ void app_main(void) {
             esp_err_t e = ble_ctrl_enable(display_enabled);
             if (e == ESP_OK && display_enabled) e = ble_ctrl_advertise(true);
             ESP_LOGI(TAG, "display set BLE %d result=%d", display_enabled, e);
-            display_notice(display_enabled ? "S3 Bluetooth on" : "S3 Bluetooth off", e != ESP_OK);
+            if (e != ESP_OK) display_notice("Could not change S3 Bluetooth", true);
             update_display_status(&hid, usb, now, true);
         }
         if (uart_link_take_refresh()) update_display_status(&hid, usb, now, true);
@@ -749,8 +867,7 @@ void app_main(void) {
         }
         if (net_mgr_take_scan(s_wifi_aps, 5, &s_wifi_ap_count)) {
             ESP_LOGI(TAG, "display WiFi scan ready count=%d", s_wifi_ap_count);
-            display_notice(s_wifi_ap_count > 0 ? "Scan complete" : "No networks found",
-                           s_wifi_ap_count <= 0);
+            if (s_wifi_ap_count <= 0) display_notice("No networks found", true);
             update_display_status(&hid, usb, now, true);
         }
         {
@@ -772,7 +889,7 @@ void app_main(void) {
             ESP_LOGI(TAG, "display WiFi connect=%d SSID=%s enterprise=%d",
                      e, connect_cfg.ssid, connect_cfg.enterprise);
             mbedtls_platform_zeroize(&connect_cfg, sizeof(connect_cfg));
-            display_notice(e == ESP_OK ? "Connecting to Wi-Fi" : "Wi-Fi connect failed", e != ESP_OK);
+            if (e != ESP_OK) display_notice("Wi-Fi connect failed", true);
             update_display_status(&hid, usb, now, true);
         }
         char forget_ssid[33];
@@ -787,26 +904,24 @@ void app_main(void) {
         }
         if (uart_link_take_ble_scan()) {
             esp_err_t e = ble_ctrl_scan();
-            display_notice(e == ESP_OK ? "Scanning Bluetooth..." :
-                           (e == ESP_ERR_INVALID_STATE ? "Turn S3 Bluetooth on first" :
-                            (e == ESP_ERR_NO_MEM ? "Already connected to 2 devices" : "Bluetooth scan failed")),
-                           e != ESP_OK);
+            if (e != ESP_OK)
+                display_notice(e == ESP_ERR_INVALID_STATE ? "Turn S3 Bluetooth on first" :
+                               "Bluetooth scan failed", true);
             update_display_status(&hid, usb, now, true);
         }
         char ble_addr[18];
         memset(ble_addr, 0, sizeof(ble_addr));
         if (uart_link_take_ble_connect(ble_addr, sizeof(ble_addr))) {
             esp_err_t e = ble_ctrl_connect_addr(ble_addr);
-            display_notice(e == ESP_OK ? "Connecting Bluetooth..." :
-                           (e == ESP_ERR_NO_MEM ? "Already connected to 2 devices" : "Bluetooth connect failed"),
-                           e != ESP_OK);
+            if (e != ESP_OK)
+                display_notice(e == ESP_ERR_NO_MEM ? "All Bluetooth links busy: disconnect one first" : "Bluetooth connect failed", true);
             memset(ble_addr, 0, sizeof(ble_addr));
             update_display_status(&hid, usb, now, true);
         }
         memset(ble_addr, 0, sizeof(ble_addr));
         if (uart_link_take_ble_disconnect(ble_addr, sizeof(ble_addr))) {
             esp_err_t e = ble_ctrl_disconnect_addr(ble_addr);
-            display_notice(e == ESP_OK ? "Disconnecting Bluetooth" : "Bluetooth disconnect failed", e != ESP_OK);
+            if (e != ESP_OK) display_notice("Bluetooth disconnect failed", true);
             memset(ble_addr, 0, sizeof(ble_addr));
             update_display_status(&hid, usb, now, true);
         }
@@ -863,8 +978,7 @@ void app_main(void) {
         }
         int totp_type = -1;
         if (uart_link_take_otp_type(&totp_type)) {
-            if (!otp_kbd_request(totp_type))
-                display_notice("Could not type code", true);
+            (void)otp_kbd_request(totp_type);   /* sends its own result notice */
             update_display_status(&hid, usb, now, true);
         }
         bool type_enter_on = true;
@@ -886,17 +1000,45 @@ void app_main(void) {
         {
             char pin_old[73] = {0};
             if (uart_link_take_pin_change(pin_old, sizeof(pin_old), pin_new, sizeof(pin_new))) {
-                if (!pin_worker_submit(pin_old, pin_new))
+                if (!pin_worker_submit(PIN_JOB_CHANGE, pin_old, pin_new))
                     display_notice("PIN change busy", true);
                 mbedtls_platform_zeroize(pin_old, sizeof(pin_old));
                 mbedtls_platform_zeroize(pin_new, sizeof(pin_new));
             }
-            esp_err_t e;
-            if (pin_worker_take_result(&e)) {
-                if (e == ESP_OK) fp_lab_custom_set(true);
-                pin_custom_refresh();
-                display_notice(e == ESP_OK ? "FIDO PIN changed" : "PIN change failed", e != ESP_OK);
-                ESP_LOGI(TAG, "display PIN change result=%d", e);
+            /* Boot unlock: PIN typed on the display lock screen. */
+            if (uart_link_take_unlock(pin_old, sizeof(pin_old))) {
+                if (!pin_worker_submit(PIN_JOB_UNLOCK, NULL, pin_old))
+                    display_notice("Busy, try again", true);
+                mbedtls_platform_zeroize(pin_old, sizeof(pin_old));
+            }
+            if (uart_link_take_lock()) {
+                if (!pin_worker_submit(PIN_JOB_LOCK, NULL, NULL))
+                    display_notice("Busy, try again", true);
+            }
+            pin_res_t r;
+            if (pin_worker_take_result(&r)) {
+                const esp_err_t e = r.err;
+                if (r.kind == PIN_JOB_UNLOCK) {
+                    char msg[48];
+                    if (e == ESP_OK) snprintf(msg, sizeof(msg), "Key unlocked");
+                    else if (e == ESP_ERR_INVALID_RESPONSE)
+                        snprintf(msg, sizeof(msg), "Wrong PIN - %u tries left", (unsigned)fp_lab_pin_retries());
+                    else if (e == ESP_ERR_NOT_FINISHED)
+                        snprintf(msg, sizeof(msg), "3 wrong PINs: power-cycle the key");
+                    else if (e == ESP_ERR_NOT_ALLOWED) snprintf(msg, sizeof(msg), "PIN blocked");
+                    else if (e == ESP_ERR_INVALID_ARG) snprintf(msg, sizeof(msg), "PIN must be 12-63 characters");
+                    else snprintf(msg, sizeof(msg), "Unlock failed");
+                    display_notice(msg, e != ESP_OK);
+                    ESP_LOGI(TAG, "display unlock result=%d", e);   /* result code only */
+                } else if (r.kind == PIN_JOB_LOCK) {
+                    display_notice("Key locked", false);
+                    ESP_LOGI(TAG, "display lock");
+                } else {
+                    if (e == ESP_OK) fp_lab_custom_set(true);
+                    pin_custom_refresh();
+                    display_notice(e == ESP_OK ? "FIDO PIN changed" : "PIN change failed", e != ESP_OK);
+                    ESP_LOGI(TAG, "display PIN change result=%d", e);
+                }
                 update_display_status(&hid, usb, now, true);
             }
         }
@@ -919,7 +1061,7 @@ void app_main(void) {
         {
             /* Cheap NVS read; picks up CTAP setPIN/changePIN from a browser. */
             static uint32_t last_pin_check;
-            if ((uint32_t)(now - last_pin_check) >= 2000u) {
+            if ((uint32_t)(now - last_pin_check) >= 15000u) {   /* SUR-61: was 2 s; CTAP path refreshes on its own */
                 last_pin_check = now;
                 if (fp_lab_custom_get() >= 0) {
                     bool before = s_pin_custom;
@@ -937,7 +1079,7 @@ void app_main(void) {
         if (pressed && was_pressed && !long_fired &&
             (uint32_t)(now-press_start_ms)>=LONG_PRESS_MS) {
             long_fired=true;
-            if (!hid.waiting_for_touch) {
+            if (!any_waiting(&hid)) {
                 if (s_otp_mode) {
                     s_otp_mode = false;
                     ESP_LOGI(TAG, "TOTP exit");
@@ -960,15 +1102,19 @@ void app_main(void) {
                     }
                 } else {
                     ESP_LOGI(TAG,"Touch UP on GPIO%d", (int)PIN_USER_PRESENCE);
-                    ctaphid_touch(&hid,now);
+                    if (hid.waiting_for_touch) ctaphid_touch(&hid,now);
+                    else if (ble_hid_ctaphid() && ble_hid_ctaphid()->waiting_for_touch) ctaphid_touch(ble_hid_ctaphid(),now);
+                    else if (ctapble_waiting_for_touch()) ctapble_touch_for_nonce(0, now);
+                    else ctaphid_touch(&hid,now);
                 }
             }
         }
         was_pressed=pressed;
 
         static bool was_pending = false;
-        if (hid.waiting_for_touch != was_pending) {
-            was_pending = hid.waiting_for_touch;
+        const bool any_pending = any_waiting(&hid);
+        if (any_pending != was_pending) {
+            was_pending = any_pending;
             update_display_status(&hid, usb, now, true);
         }
     }

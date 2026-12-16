@@ -1,4 +1,14 @@
-# Name,   Type, SubType, Offset,  Size, Flags
-nvs,      data, nvs,     ,        0x6000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        0x200000,
+# Name,   Type, SubType, Offset,   Size,     Flags
+# Stage A (2026-12-16): the old plaintext stores keep their exact offsets/sizes and are
+# only relabelled (nvs -> nvs_old, otpstore -> otp_old). The new encrypted stores (HMAC
+# NVS encryption) take the labels "nvs" and "otpstore" in a region verified blank in
+# the 2026-12-16 flash dump.
+nvs_old,  data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xF000,   0x1000,
+factory,  app,  factory, 0x10000,  0x200000,
+otp_old,  data, nvs,     0x210000, 0x20000,
+otadata,  data, ota,     0x230000, 0x2000,
+ota_0,    app,  ota_0,   0x240000, 0x300000,
+ota_1,    app,  ota_1,   0x580000, 0x300000,
+nvs,      data, nvs,     0x880000, 0x10000,
+otpstore, data, nvs,     0x890000, 0x20000,

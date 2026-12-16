@@ -16,8 +16,9 @@
  * then I2C0 = SDA21/SCL47; DS3231 / MAX17043 live on them too), so the stock esp32 HAL never
  * creates a second driver. Every transaction takes the per-bus lock from i2c_bus.c and the
  * whole detection holds the ATECC lock, so i2cscan / battery / RTC polling cannot interleave.
- * STRICTLY READ-ONLY: only Info, Read (serial / lock bytes) and Random with
- * no seed update. No lock, write, genkey, privwrite or update_extra calls.
+ * atecc_init() is STRICTLY READ-ONLY: only Info, Read (serial / lock bytes) and Random
+ * with no seed update. The write / genkey / lock wrappers at the end of this file are
+ * only called from the explicit, admin + PIN gated provisioning flow (fk_provision.c).
  */
 
 static const char *TAG = "atecc";
@@ -27,6 +28,9 @@ static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_dev;
 static bool s_ok;
 static const char *s_bus_name = "none";
+static bool s_cfg_locked;
+static bool s_data_locked;
+static uint8_t s_sn[ATCA_SERIAL_NUM_SIZE];
 #define BUS_LOCK_MS 500
 
 static ATCA_STATUS hal_tx(const uint8_t *buf, size_t n) {
@@ -240,15 +244,18 @@ static esp_err_t atecc_init_locked(void) {
     }
     ATCA_STATUS rst = random_no_seed_update(rnd);
 
-    char sn_hex[ATCA_SERIAL_NUM_SIZE * 2 + 1];
-    for (int i = 0; i < ATCA_SERIAL_NUM_SIZE; i++) snprintf(&sn_hex[i * 2], 3, "%02X", sn[i]);
-
-    ESP_LOGI(TAG, "ATECC608B found on %s, SN=%s, rev=%02X%02X%02X%02X, config locked: %s, data locked: %s",
-             s_bus_name, sn_hex, rev[0], rev[1], rev[2], rev[3],
+    memcpy(s_sn, sn, sizeof(s_sn));
+    s_cfg_locked = cfg_locked;
+    s_data_locked = data_locked;
+    /* Serial is masked in the log (first and last byte only). */
+    ESP_LOGI(TAG, "ATECC608B found on %s, SN=%02X..%02X, rev=%02X%02X%02X%02X, config locked: %s, data locked: %s",
+             s_bus_name, sn[0], sn[ATCA_SERIAL_NUM_SIZE - 1], rev[0], rev[1], rev[2], rev[3],
              cfg_locked ? "yes" : "no", data_locked ? "yes" : "no");
     if (rst == ATCA_SUCCESS) {
-        ESP_LOGI(TAG, "random liveness OK (%02x%02x...)%s", rnd[0], rnd[1],
-                 cfg_locked ? "" : " — fixed test pattern until the config zone is locked");
+        bool pattern = true;
+        for (int i = 0; i < RANDOM_NUM_SIZE; i++) if (rnd[i] != 0xFF) pattern = false;
+        ESP_LOGI(TAG, "random liveness OK (%s)%s", pattern ? "test pattern" : "random",
+                 cfg_locked ? "" : " - fixed test pattern until the config zone is locked");
     } else {
         ESP_LOGW(TAG, "random liveness FAILED status=0x%02x", (unsigned)rst);
     }
@@ -265,4 +272,138 @@ fail:
     }
     s_ok = false;
     return ESP_FAIL;
+}
+
+/* ------------------------------------------------------------------------------------
+ * Lock-holding wrappers. Each takes the ATECC mutex (bus users cannot interleave), runs
+ * one cryptoauthlib call, then puts the chip to sleep (TempKey is not needed across calls).
+ * ---------------------------------------------------------------------------------- */
+#define CHIP_LOCK_MS 3000
+
+static bool chip_begin(void) {
+    if (!s_ok) return false;
+    return i2c_bus_atecc_lock(CHIP_LOCK_MS);
+}
+
+static esp_err_t chip_end(ATCA_STATUS st, const char *what) {
+    if (hal_wake(NULL) == ATCA_SUCCESS) (void)hal_sleep(NULL);
+    i2c_bus_atecc_unlock();
+    if (st != ATCA_SUCCESS) {
+        ESP_LOGW(TAG, "%s failed: status=0x%02x", what, (unsigned)st);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+bool atecc_config_locked(void) { return s_ok && s_cfg_locked; }
+bool atecc_data_locked(void) { return s_ok && s_data_locked; }
+
+bool atecc_serial(uint8_t out[9]) {
+    if (!s_ok || !out) return false;
+    memcpy(out, s_sn, ATCA_SERIAL_NUM_SIZE);
+    return true;
+}
+
+esp_err_t atecc_refresh_lock_state(void) {
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    bool c = false, d = false;
+    ATCA_STATUS st = atcab_is_locked(LOCK_ZONE_CONFIG, &c);
+    if (st == ATCA_SUCCESS) st = atcab_is_locked(LOCK_ZONE_DATA, &d);
+    if (st == ATCA_SUCCESS) {
+        s_cfg_locked = c;
+        s_data_locked = d;
+    }
+    return chip_end(st, "lock state read");
+}
+
+esp_err_t atecc_read_config(uint8_t out[128]) {
+    if (!out) return ESP_ERR_INVALID_ARG;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_read_config_zone(out), "config read");
+}
+
+esp_err_t atecc_mac(uint16_t slot, const uint8_t challenge[32], uint8_t out[32]) {
+    if (!challenge || !out || slot > 15) return ESP_ERR_INVALID_ARG;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_mac(MAC_MODE_CHALLENGE, slot, challenge, out), "mac");
+}
+
+esp_err_t atecc_random(uint8_t out[32]) {
+    if (!out) return ESP_ERR_INVALID_ARG;
+    if (!s_cfg_locked) return ESP_ERR_INVALID_STATE;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    ATCA_STATUS st = atcab_random(out);
+    esp_err_t e = chip_end(st, "random");
+    if (e == ESP_OK) {
+        bool pattern = true;
+        for (int i = 0; i < 32; i++) if (out[i] != 0xFF) pattern = false;
+        if (pattern) {
+            memset(out, 0, 32);
+            ESP_LOGW(TAG, "random returned the test pattern");
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    return e;
+}
+
+esp_err_t atecc_get_pubkey(uint16_t slot, uint8_t pub[64]) {
+    if (!pub || slot > 15) return ESP_ERR_INVALID_ARG;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_get_pubkey(slot, pub), "get pubkey");
+}
+
+esp_err_t atecc_sign(uint16_t slot, const uint8_t digest[32], uint8_t sig[64]) {
+    if (!digest || !sig || slot > 15) return ESP_ERR_INVALID_ARG;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_sign(slot, digest, sig), "sign");
+}
+
+esp_err_t atecc_counter_read(uint16_t id, uint32_t *value) {
+    if (!value || id > 1) return ESP_ERR_INVALID_ARG;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_counter_read(id, value), "counter read");
+}
+
+esp_err_t atecc_counter_increment(uint16_t id, uint32_t *value) {
+    if (!value || id > 1) return ESP_ERR_INVALID_ARG;
+    if (!s_cfg_locked) return ESP_ERR_INVALID_STATE;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_counter_increment(id, value), "counter increment");
+}
+
+/* Locks the config zone only if the chip's config CRC equals the CRC of expected_config,
+ * so a config that changed between our compare and the lock is never frozen. */
+esp_err_t atecc_lock_config_crc(const uint8_t expected_config[128]) {
+    if (!expected_config) return ESP_ERR_INVALID_ARG;
+    uint8_t crc[2] = {0};
+    atCRC(ATCA_ECC_CONFIG_SIZE, expected_config, crc);
+    uint16_t summary = (uint16_t)crc[0] | ((uint16_t)crc[1] << 8);
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    ATCA_STATUS st = atcab_lock_config_zone_crc(summary);
+    esp_err_t e = chip_end(st, "LOCK CONFIG");
+    if (e == ESP_OK) s_cfg_locked = true;
+    return e;
+}
+
+esp_err_t atecc_write_slot32(uint16_t slot, const uint8_t data[32]) {
+    if (!data || slot > 15) return ESP_ERR_INVALID_ARG;
+    if (s_data_locked) return ESP_ERR_INVALID_STATE; /* clear writes only before the data lock */
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_write_zone(ATCA_ZONE_DATA, slot, 0, 0, data, 32), "slot write");
+}
+
+esp_err_t atecc_genkey(uint16_t slot, uint8_t pub[64]) {
+    if (!pub || slot > 15) return ESP_ERR_INVALID_ARG;
+    if (!s_cfg_locked) return ESP_ERR_INVALID_STATE;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    return chip_end(atcab_genkey(slot, pub), "genkey");
+}
+
+esp_err_t atecc_lock_data(void) {
+    if (!s_cfg_locked) return ESP_ERR_INVALID_STATE;
+    if (!chip_begin()) return ESP_ERR_INVALID_STATE;
+    ATCA_STATUS st = atcab_lock_data_zone();
+    esp_err_t e = chip_end(st, "LOCK DATA");
+    if (e == ESP_OK) s_data_locked = true;
+    return e;
 }

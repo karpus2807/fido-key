@@ -211,7 +211,7 @@ void hardwareLoop() {
   if (!brightnessOverridden && !autoEnabled) {
     if (appliedBrightness != manualBrightness) applyPwm(manualBrightness);
   }
-  if ((uint32_t)(now - lastLdrLogMs) >= 1000) {
+  if ((uint32_t)(now - lastLdrLogMs) >= 30000) {   // SUR-61: was every 1 s (serial spam)
     lastLdrLogMs = now;
     Serial.printf("[LDR] raw=%d min=%d max=%d pwm=%d target=%d lo=%d hi=%d inv=%d sens=%d led=%d auto=%d\n",
                   ldrRaw, ldrSessionSeeded ? ldrSessionLo : ldrRaw,
